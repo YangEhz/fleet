@@ -1,5 +1,5 @@
-// INPUT: clap CLI 参数（--root 与子命令 run / ask / sessions / ps / stats / ack / list / probe / gate / execute / cancel / authorize / doctor / init / invite / join / callers / revoke / update）
-// OUTPUT: 二进制入口 main，将各子命令路由到对应模块并以协议退出码（0/1/2/3/4）退出
+// INPUT: clap CLI 参数（--root 与可选子命令 ui / run / ask / sessions / ps / stats / ack / list / probe / gate / execute / cancel / authorize / doctor / init / invite / join / callers / revoke / update）
+// OUTPUT: 二进制入口 main，无子命令默认启动 TUI，或将各子命令路由到对应模块并以协议退出码（0/1/2/3/4）退出
 // POS: fleet 统一 CLI 二进制入口
 
 use std::path::{Path, PathBuf};
@@ -12,8 +12,9 @@ use fleet::dispatch::{run_ack, run_dispatch, run_list};
 use fleet::executor::{run_cancel, run_execute};
 use fleet::gate::run_gate;
 use fleet::invite::{run_callers, run_invite, run_join, run_revoke};
-use fleet::monitor::{run_ps, run_stats};
+use fleet::monitor::{run_ps_with_format, run_stats, PsFormat};
 use fleet::runtime::{build_probe_json, format_authorized_key_line, resolve_root};
+use fleet::tui::run_tui;
 use fleet::update::{maybe_print_update_notice, run_update};
 
 #[derive(Debug, Parser)]
@@ -28,11 +29,13 @@ struct Cli {
     root: Option<PathBuf>,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Open the interactive live TUI dashboard
+    Ui,
     /// Pick an available host and dispatch a named task
     Run {
         task: String,
@@ -57,7 +60,14 @@ enum Commands {
     /// List locally saved agent sessions
     Sessions,
     /// Show active jobs, slots, and device locks
-    Ps,
+    Ps {
+        /// Output compact plain text instead of a card
+        #[arg(long)]
+        plain: bool,
+        /// Output single-line JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Show recent job statistics
     Stats {
         #[arg(long, default_value_t = 7)]
@@ -119,6 +129,8 @@ enum Commands {
         ttl: u64,
         #[arg(long, default_value_t = 0)]
         port: u16,
+        #[arg(long, value_name = "HOST")]
+        host: Option<String>,
     },
     /// Join a fleet host using an invite URL
     Join { url: String },
@@ -133,8 +145,19 @@ enum Commands {
     },
 }
 
+fn ps_format(plain: bool, json: bool) -> PsFormat {
+    if json {
+        PsFormat::Json
+    } else if plain {
+        PsFormat::Plain
+    } else {
+        PsFormat::Card
+    }
+}
+
 fn dispatch_cli(root: &Path, command: Commands) -> i32 {
     match command {
+        Commands::Ui => run_tui(root),
         Commands::Run { task, pairs } => run_dispatch(root, &task, &pairs),
         Commands::Ask {
             prompt,
@@ -155,7 +178,7 @@ fn dispatch_cli(root: &Path, command: Commands) -> i32 {
             },
         ),
         Commands::Sessions => run_sessions(root),
-        Commands::Ps => run_ps(root),
+        Commands::Ps { plain, json } => run_ps_with_format(root, ps_format(plain, json)),
         Commands::Stats { since, caller } => run_stats(root, since, caller.as_deref()),
         Commands::Ack { job_id, id } => run_ack(root, &job_id, &id),
         Commands::List => run_list(root),
@@ -239,7 +262,8 @@ fn dispatch_cli(root: &Path, command: Commands) -> i32 {
             tasks,
             ttl,
             port,
-        } => run_invite(root, &caller, tasks.as_deref(), ttl, port),
+            host,
+        } => run_invite(root, &caller, tasks.as_deref(), ttl, port, host.as_deref()),
         Commands::Join { url } => run_join(root, &url),
         Commands::Callers => run_callers(root),
         Commands::Revoke { caller } => run_revoke(root, &caller),
@@ -247,28 +271,33 @@ fn dispatch_cli(root: &Path, command: Commands) -> i32 {
     }
 }
 
-fn should_check_update(cmd: &Commands) -> bool {
+fn should_check_update(cmd: Option<&Commands>) -> bool {
     matches!(
         cmd,
-        Commands::Run { .. }
-            | Commands::Ask { .. }
-            | Commands::Sessions
-            | Commands::Ps
-            | Commands::Stats { .. }
-            | Commands::List
-            | Commands::Doctor
-            | Commands::Invite { .. }
-            | Commands::Join { .. }
-            | Commands::Callers
-            | Commands::Revoke { .. }
+        Some(
+            Commands::Run { .. }
+                | Commands::Ask { .. }
+                | Commands::Sessions
+                | Commands::Ps { json: false, .. }
+                | Commands::Stats { .. }
+                | Commands::List
+                | Commands::Doctor
+                | Commands::Invite { .. }
+                | Commands::Join { .. }
+                | Commands::Callers
+                | Commands::Revoke { .. }
+        )
     )
 }
 
 fn main() {
     let cli = Cli::parse();
     let root = resolve_root(cli.root.as_deref());
-    let notify_update = should_check_update(&cli.command);
-    let code = dispatch_cli(&root, cli.command);
+    let notify_update = should_check_update(cli.command.as_ref());
+    let code = match cli.command {
+        Some(cmd) => dispatch_cli(&root, cmd),
+        None => run_tui(&root),
+    };
     if notify_update {
         maybe_print_update_notice(&root);
     }
@@ -283,6 +312,18 @@ mod tests {
 
     #[test]
     fn cli_parses_all_subcommands_and_trailing_hyphen_args() {
+        let bare_cli = Cli::try_parse_from(["fleet"]).unwrap();
+        assert!(bare_cli.command.is_none());
+        assert!(!should_check_update(bare_cli.command.as_ref()));
+
+        let bare_with_root = Cli::try_parse_from(["fleet", "--root", "/tmp/ws"]).unwrap();
+        assert_eq!(bare_with_root.root, Some(PathBuf::from("/tmp/ws")));
+        assert!(bare_with_root.command.is_none());
+
+        let ui_cli = Cli::try_parse_from(["fleet", "ui"]).unwrap();
+        assert!(matches!(ui_cli.command, Some(Commands::Ui)));
+        assert!(!should_check_update(ui_cli.command.as_ref()));
+
         let cli = Cli::try_parse_from([
             "fleet",
             "--root",
@@ -294,7 +335,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(cli.root, Some(PathBuf::from("/tmp/ws")));
-        match cli.command {
+        match cli.command.unwrap() {
             Commands::Run { task, pairs } => {
                 assert_eq!(task, "midscene-ios");
                 assert_eq!(pairs, vec!["script=smoke.mjs", "arg=-v"]);
@@ -313,7 +354,7 @@ mod tests {
             "arg=-x",
         ])
         .unwrap();
-        match gate_cli.command {
+        match gate_cli.command.unwrap() {
             Commands::Gate { caller, cmd } => {
                 assert_eq!(caller.as_deref(), Some("alice"));
                 assert_eq!(cmd, vec!["run", "j1", "t1", "arg=-x"]);
@@ -331,7 +372,7 @@ mod tests {
             "flag=-z",
         ])
         .unwrap();
-        match exec_cli.command {
+        match exec_cli.command.unwrap() {
             Commands::Execute {
                 caller,
                 job_id,
@@ -359,7 +400,7 @@ mod tests {
             "20261231",
         ])
         .unwrap();
-        match auth_cli.command {
+        match auth_cli.command.unwrap() {
             Commands::Authorize {
                 caller,
                 pubkey_file,
@@ -383,7 +424,7 @@ mod tests {
             "fleet-mac2",
         ])
         .unwrap();
-        match init_cli.command {
+        match init_cli.command.unwrap() {
             Commands::Init {
                 peer_name,
                 peer_ssh,
@@ -401,17 +442,19 @@ mod tests {
         assert!(Cli::try_parse_from(["fleet", "doctor"]).is_ok());
 
         let invite_default = Cli::try_parse_from(["fleet", "invite", "alice"]).unwrap();
-        match invite_default.command {
+        match invite_default.command.unwrap() {
             Commands::Invite {
                 caller,
                 tasks,
                 ttl,
                 port,
+                host,
             } => {
                 assert_eq!(caller, "alice");
                 assert_eq!(tasks, None);
                 assert_eq!(ttl, 600);
                 assert_eq!(port, 0);
+                assert_eq!(host, None);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -428,42 +471,63 @@ mod tests {
             "8080",
         ])
         .unwrap();
-        match invite_opts.command {
+        match invite_opts.command.unwrap() {
             Commands::Invite {
                 caller,
                 tasks,
                 ttl,
                 port,
+                host,
             } => {
                 assert_eq!(caller, "bob");
                 assert_eq!(tasks.as_deref(), Some("prepare-ios,midscene-ios"));
                 assert_eq!(ttl, 300);
                 assert_eq!(port, 8080);
+                assert_eq!(host, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let invite_host =
+            Cli::try_parse_from(["fleet", "invite", "kai", "--host", "192.168.5.207"]).unwrap();
+        match invite_host.command.unwrap() {
+            Commands::Invite {
+                caller,
+                tasks,
+                ttl,
+                port,
+                host,
+            } => {
+                assert_eq!(caller, "kai");
+                assert_eq!(tasks, None);
+                assert_eq!(ttl, 600);
+                assert_eq!(port, 0);
+                assert_eq!(host.as_deref(), Some("192.168.5.207"));
             }
             other => panic!("unexpected command: {other:?}"),
         }
 
         let join_cli =
             Cli::try_parse_from(["fleet", "join", "http://192.168.1.10:8080/join/tok1"]).unwrap();
-        match join_cli.command {
+        match join_cli.command.unwrap() {
             Commands::Join { url } => assert_eq!(url, "http://192.168.1.10:8080/join/tok1"),
             other => panic!("unexpected command: {other:?}"),
         }
 
         assert!(matches!(
             Cli::try_parse_from(["fleet", "callers"]).unwrap().command,
-            Commands::Callers
+            Some(Commands::Callers)
         ));
 
         let revoke_cli = Cli::try_parse_from(["fleet", "revoke", "alice"]).unwrap();
-        match revoke_cli.command {
+        match revoke_cli.command.unwrap() {
             Commands::Revoke { caller } => assert_eq!(caller, "alice"),
             other => panic!("unexpected command: {other:?}"),
         }
 
         let ask_default = Cli::try_parse_from(["fleet", "ask", "check build"]).unwrap();
-        assert!(should_check_update(&ask_default.command));
-        match ask_default.command {
+        assert!(should_check_update(ask_default.command.as_ref()));
+        match ask_default.command.unwrap() {
             Commands::Ask {
                 prompt,
                 file,
@@ -497,7 +561,7 @@ mod tests {
             "implement it",
         ])
         .unwrap();
-        match ask_opts.command {
+        match ask_opts.command.unwrap() {
             Commands::Ask {
                 prompt,
                 file,
@@ -517,16 +581,49 @@ mod tests {
         }
 
         let sessions_cli = Cli::try_parse_from(["fleet", "sessions"]).unwrap();
-        assert!(should_check_update(&sessions_cli.command));
-        assert!(matches!(sessions_cli.command, Commands::Sessions));
+        assert!(should_check_update(sessions_cli.command.as_ref()));
+        assert!(matches!(sessions_cli.command, Some(Commands::Sessions)));
 
         let ps_cli = Cli::try_parse_from(["fleet", "ps"]).unwrap();
-        assert!(should_check_update(&ps_cli.command));
-        assert!(matches!(ps_cli.command, Commands::Ps));
+        assert!(should_check_update(ps_cli.command.as_ref()));
+        assert!(matches!(
+            ps_cli.command,
+            Some(Commands::Ps {
+                plain: false,
+                json: false
+            })
+        ));
+        assert_eq!(ps_format(false, false), PsFormat::Card);
+
+        let ps_plain = Cli::try_parse_from(["fleet", "ps", "--plain"]).unwrap();
+        assert!(should_check_update(ps_plain.command.as_ref()));
+        assert!(matches!(
+            ps_plain.command,
+            Some(Commands::Ps {
+                plain: true,
+                json: false
+            })
+        ));
+        assert_eq!(ps_format(true, false), PsFormat::Plain);
+
+        let ps_json = Cli::try_parse_from(["fleet", "ps", "--json"]).unwrap();
+        assert!(!should_check_update(ps_json.command.as_ref()));
+        assert!(matches!(
+            ps_json.command,
+            Some(Commands::Ps {
+                plain: false,
+                json: true
+            })
+        ));
+        assert_eq!(ps_format(false, true), PsFormat::Json);
+
+        let ps_both = Cli::try_parse_from(["fleet", "ps", "--plain", "--json"]).unwrap();
+        assert!(!should_check_update(ps_both.command.as_ref()));
+        assert_eq!(ps_format(true, true), PsFormat::Json);
 
         let stats_default = Cli::try_parse_from(["fleet", "stats"]).unwrap();
-        assert!(should_check_update(&stats_default.command));
-        match stats_default.command {
+        assert!(should_check_update(stats_default.command.as_ref()));
+        match stats_default.command.unwrap() {
             Commands::Stats { since, caller } => {
                 assert_eq!(since, 7);
                 assert_eq!(caller, None);
@@ -536,7 +633,7 @@ mod tests {
 
         let stats_opts =
             Cli::try_parse_from(["fleet", "stats", "--since", "30", "--caller", "alice"]).unwrap();
-        match stats_opts.command {
+        match stats_opts.command.unwrap() {
             Commands::Stats { since, caller } => {
                 assert_eq!(since, 30);
                 assert_eq!(caller.as_deref(), Some("alice"));

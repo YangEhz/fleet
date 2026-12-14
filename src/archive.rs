@@ -590,162 +590,230 @@ fn read_lock_pid(dir: &Path) -> Option<u32> {
     }
 }
 
-/// Checks local fleet workspace health:
-/// `fleet/hosts.json`, `fleet/local.json`, `fleet/tasks.json`,
-/// stale `runtime/.lock-*` / `runtime/.slot-*`, `env.sh`,
-/// `WDA-DD/Build/Products/*.xctestrun`, and `ssh` availability.
-pub fn run_doctor(root: &Path) -> (bool, Vec<String>) {
+fn probe_remote_ssh(alias: &str) -> Result<serde_json::Value, String> {
+    match ssh_exec(alias, "probe", None) {
+        Ok(out) if out.exit_code == 0 => {
+            let val: serde_json::Value = serde_json::from_slice(&out.stdout)
+                .map_err(|e| format!("invalid probe JSON: {e}"))?;
+            if !val.is_object() {
+                return Err("probe returned non-object JSON".to_string());
+            }
+            Ok(val)
+        }
+        Ok(out) => {
+            let msg = out.stderr.trim();
+            if msg.is_empty() {
+                Err(format!("probe exited with code {}", out.exit_code))
+            } else {
+                Err(format!("exit {}: {msg}", out.exit_code))
+            }
+        }
+        Err(e) => Err(format!("ssh failed: {e}")),
+    }
+}
+
+fn format_probe_summary(val: &serde_json::Value) -> Result<String, String> {
+    if !val.is_object() {
+        return Err("probe returned non-object JSON".to_string());
+    }
+    let enabled = val
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .map_or_else(|| "?".to_string(), |b| b.to_string());
+    let slots_free = val
+        .get("slotsFree")
+        .and_then(|v| {
+            v.as_u64()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        })
+        .unwrap_or_else(|| "?".to_string());
+    let avail_gb = val
+        .get("availGB")
+        .and_then(|v| v.as_f64())
+        .map_or_else(|| "?".to_string(), |g| format!("{g:.1}"));
+    let load1 = val
+        .get("load1")
+        .and_then(|v| v.as_f64())
+        .map_or_else(|| "?".to_string(), |l| format!("{l:.2}"));
+    let tasks = val
+        .get("tasks")
+        .and_then(|v| v.as_object())
+        .map_or(0, |m| m.len());
+    Ok(format!(
+        "enabled={enabled}, slotsFree={slots_free}, availGB={avail_gb}, load1={load1}, tasks={tasks}"
+    ))
+}
+
+/// Checks fleet workspace health in either caller-only mode or host/bidirectional mode,
+/// probing configured remote hosts via `probe_remote`.
+pub(crate) fn run_doctor_with_probe<F>(root: &Path, mut probe_remote: F) -> (bool, Vec<String>)
+where
+    F: FnMut(&str) -> Result<serde_json::Value, String>,
+{
     let mut all_ok = true;
     let mut lines = Vec::new();
     let fleet_dir = root.join("fleet");
 
     // 1. hosts.json
     let hosts_path = fleet_dir.join("hosts.json");
-    match fs::read_to_string(&hosts_path) {
+    let hosts: Vec<HostEntry> = match fs::read_to_string(&hosts_path) {
         Ok(text) => match serde_json::from_str::<Vec<HostEntry>>(&text) {
             Ok(list) if list.is_empty() => {
                 all_ok = false;
                 lines.push("[FAIL] fleet/hosts.json: empty host list".to_string());
+                Vec::new()
             }
             Ok(list) => {
                 lines.push(format!(
                     "[OK] fleet/hosts.json: {} host(s) configured",
                     list.len()
                 ));
+                list
             }
             Err(e) => {
                 all_ok = false;
                 lines.push(format!("[FAIL] fleet/hosts.json: invalid JSON: {e}"));
+                Vec::new()
             }
         },
         Err(e) => {
             all_ok = false;
             lines.push(format!("[FAIL] fleet/hosts.json: {e}"));
+            Vec::new()
         }
-    }
+    };
 
-    // 2. local.json
-    let local_path = fleet_dir.join("local.json");
-    match fs::read_to_string(&local_path) {
-        Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
-            Ok(val) if val.is_object() => {
-                let name = val
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("<unnamed>");
-                lines.push(format!("[OK] fleet/local.json: valid (name={name})"));
-            }
-            Ok(_) => {
-                all_ok = false;
-                lines.push("[FAIL] fleet/local.json: root must be a JSON object".to_string());
-            }
-            Err(e) => {
-                all_ok = false;
-                lines.push(format!("[FAIL] fleet/local.json: invalid JSON: {e}"));
-            }
-        },
-        Err(e) => {
-            all_ok = false;
-            lines.push(format!("[FAIL] fleet/local.json: {e}"));
-        }
-    }
+    let has_local_host =
+        hosts.iter().any(|h| h.ssh.is_none()) || fleet_dir.join("local.json").exists();
 
-    // 3. tasks.json
-    let tasks_path = fleet_dir.join("tasks.json");
-    match fs::read_to_string(&tasks_path) {
-        Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
-            Ok(val) => match val.get("tasks").and_then(|v| v.as_object()) {
-                Some(map) => {
-                    lines.push(format!(
-                        "[OK] fleet/tasks.json: {} task(s) registered",
-                        map.len()
-                    ));
+    if !has_local_host {
+        lines.push("[INFO] mode: caller-only (no local worker config required)".to_string());
+    } else {
+        // 2. local.json
+        let local_path = fleet_dir.join("local.json");
+        match fs::read_to_string(&local_path) {
+            Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(val) if val.is_object() => {
+                    let name = val
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("<unnamed>");
+                    lines.push(format!("[OK] fleet/local.json: valid (name={name})"));
                 }
-                None => {
+                Ok(_) => {
                     all_ok = false;
-                    lines.push(
-                        "[FAIL] fleet/tasks.json: missing top-level \"tasks\" object".to_string(),
-                    );
+                    lines.push("[FAIL] fleet/local.json: root must be a JSON object".to_string());
+                }
+                Err(e) => {
+                    all_ok = false;
+                    lines.push(format!("[FAIL] fleet/local.json: invalid JSON: {e}"));
                 }
             },
             Err(e) => {
                 all_ok = false;
-                lines.push(format!("[FAIL] fleet/tasks.json: invalid JSON: {e}"));
+                lines.push(format!("[FAIL] fleet/local.json: {e}"));
             }
-        },
-        Err(e) => {
-            all_ok = false;
-            lines.push(format!("[FAIL] fleet/tasks.json: {e}"));
         }
-    }
 
-    // 4. stale .lock-* / .slot-*
-    let runtime_dir = root.join("runtime");
-    if runtime_dir.is_dir() {
-        let mut stale = Vec::new();
-        if let Ok(entries) = fs::read_dir(&runtime_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if !(name.starts_with(".lock-") || name.starts_with(".slot-")) {
-                    continue;
+        // 3. tasks.json
+        let tasks_path = fleet_dir.join("tasks.json");
+        match fs::read_to_string(&tasks_path) {
+            Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(val) => match val.get("tasks").and_then(|v| v.as_object()) {
+                    Some(map) => {
+                        lines.push(format!(
+                            "[OK] fleet/tasks.json: {} task(s) registered",
+                            map.len()
+                        ));
+                    }
+                    None => {
+                        all_ok = false;
+                        lines.push(
+                            "[FAIL] fleet/tasks.json: missing top-level \"tasks\" object"
+                                .to_string(),
+                        );
+                    }
+                },
+                Err(e) => {
+                    all_ok = false;
+                    lines.push(format!("[FAIL] fleet/tasks.json: invalid JSON: {e}"));
                 }
-                let path = entry.path();
-                if !path.is_dir() {
-                    continue;
+            },
+            Err(e) => {
+                all_ok = false;
+                lines.push(format!("[FAIL] fleet/tasks.json: {e}"));
+            }
+        }
+
+        // 4. stale .lock-* / .slot-*
+        let runtime_dir = root.join("runtime");
+        if runtime_dir.is_dir() {
+            let mut stale = Vec::new();
+            if let Ok(entries) = fs::read_dir(&runtime_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if !(name.starts_with(".lock-") || name.starts_with(".slot-")) {
+                        continue;
+                    }
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    match read_lock_pid(&path) {
+                        Some(pid) if is_pid_alive(pid) => {}
+                        Some(pid) => stale.push(format!("{name} (dead pid {pid})")),
+                        None => stale.push(format!("{name} (missing/invalid pid)")),
+                    }
                 }
-                match read_lock_pid(&path) {
-                    Some(pid) if is_pid_alive(pid) => {}
-                    Some(pid) => stale.push(format!("{name} (dead pid {pid})")),
-                    None => stale.push(format!("{name} (missing/invalid pid)")),
+            }
+            stale.sort();
+            if stale.is_empty() {
+                lines.push("[OK] runtime: no stale .lock-* or .slot-*".to_string());
+            } else {
+                all_ok = false;
+                lines.push(format!(
+                    "[FAIL] runtime: stale lock/slot entries: {}",
+                    stale.join(", ")
+                ));
+            }
+        } else {
+            lines.push("[OK] runtime: no stale .lock-* or .slot-* (dir absent)".to_string());
+        }
+
+        // 5. env.sh
+        let env_sh = root.join("env.sh");
+        if env_sh.is_file() {
+            lines.push("[OK] env.sh: present".to_string());
+        } else {
+            lines.push("[WARN] env.sh: missing (required for caller-code tasks)".to_string());
+        }
+
+        // 6. WDA-DD/Build/Products/*.xctestrun
+        let wda_dir = root.join("WDA-DD").join("Build").join("Products");
+        let mut xctestruns = Vec::new();
+        if wda_dir.is_dir() {
+            if let Ok(entries) = fs::read_dir(&wda_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.ends_with(".xctestrun") {
+                        xctestruns.push(name);
+                    }
                 }
             }
         }
-        stale.sort();
-        if stale.is_empty() {
-            lines.push("[OK] runtime: no stale .lock-* or .slot-*".to_string());
+        xctestruns.sort();
+        if xctestruns.is_empty() {
+            lines.push(
+                "[WARN] WDA-DD/Build/Products/*.xctestrun: not found (required for iOS wda tasks)"
+                    .to_string(),
+            );
         } else {
-            all_ok = false;
             lines.push(format!(
-                "[FAIL] runtime: stale lock/slot entries: {}",
-                stale.join(", ")
+                "[OK] WDA-DD/Build/Products/*.xctestrun: {}",
+                xctestruns.join(", ")
             ));
         }
-    } else {
-        lines.push("[OK] runtime: no stale .lock-* or .slot-* (dir absent)".to_string());
-    }
-
-    // 5. env.sh
-    let env_sh = root.join("env.sh");
-    if env_sh.is_file() {
-        lines.push("[OK] env.sh: present".to_string());
-    } else {
-        lines.push("[WARN] env.sh: missing (required for caller-code tasks)".to_string());
-    }
-
-    // 6. WDA-DD/Build/Products/*.xctestrun
-    let wda_dir = root.join("WDA-DD").join("Build").join("Products");
-    let mut xctestruns = Vec::new();
-    if wda_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(&wda_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.ends_with(".xctestrun") {
-                    xctestruns.push(name);
-                }
-            }
-        }
-    }
-    xctestruns.sort();
-    if xctestruns.is_empty() {
-        lines.push(
-            "[WARN] WDA-DD/Build/Products/*.xctestrun: not found (required for iOS wda tasks)"
-                .to_string(),
-        );
-    } else {
-        lines.push(format!(
-            "[OK] WDA-DD/Build/Products/*.xctestrun: {}",
-            xctestruns.join(", ")
-        ));
     }
 
     // 7. ssh availability
@@ -772,7 +840,33 @@ pub fn run_doctor(root: &Path) -> (bool, Vec<String>) {
         }
     }
 
+    // 8. remote host probes
+    for host in &hosts {
+        let Some(alias) = host.ssh.as_deref() else {
+            continue;
+        };
+        match probe_remote(alias).and_then(|val| format_probe_summary(&val)) {
+            Ok(summary) => {
+                lines.push(format!("[OK] remote {} ({alias}): {summary}", host.name));
+            }
+            Err(reason) => {
+                if !has_local_host {
+                    all_ok = false;
+                    lines.push(format!("[FAIL] remote {} ({alias}): {reason}", host.name));
+                } else {
+                    lines.push(format!("[WARN] remote {} ({alias}): {reason}", host.name));
+                }
+            }
+        }
+    }
+
     (all_ok, lines)
+}
+
+/// Checks fleet workspace health (distinguishing caller-only vs host/bidirectional nodes)
+/// and probes configured remote hosts over SSH.
+pub fn run_doctor(root: &Path) -> (bool, Vec<String>) {
+    run_doctor_with_probe(root, probe_remote_ssh)
 }
 
 fn detect_local_hostname() -> String {
@@ -1615,5 +1709,65 @@ mod tests {
         assert!(lines_stale
             .iter()
             .any(|l| l.contains("stale") && l.contains(".lock-ios")));
+    }
+
+    #[test]
+    fn run_doctor_caller_only_mode_skips_local_files_and_probes_remote() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("fleet")).unwrap();
+        fs::write(
+            root.join("fleet/hosts.json"),
+            r#"[{"name":"mac2","ssh":"fleet-mac2"}]"#,
+        )
+        .unwrap();
+
+        let mut probed = Vec::new();
+        let (ok_up, lines_up) = run_doctor_with_probe(root, |alias| {
+            probed.push(alias.to_string());
+            Ok(ok_probe())
+        });
+        assert!(ok_up, "lines: {lines_up:?}");
+        assert_eq!(probed, vec!["fleet-mac2"]);
+        assert!(lines_up
+            .iter()
+            .any(|l| l == "[INFO] mode: caller-only (no local worker config required)"));
+        assert!(lines_up.iter().any(|l| {
+            l == "[OK] remote mac2 (fleet-mac2): enabled=true, slotsFree=1, availGB=8.0, load1=1.00, tasks=1"
+        }));
+        for forbidden in ["local.json", "tasks.json", "env.sh", "WDA-DD", "[FAIL]", "[WARN]"] {
+            assert!(
+                !lines_up.iter().any(|l| l.contains(forbidden)),
+                "unexpected {forbidden} in {lines_up:?}"
+            );
+        }
+
+        let (ok_down, lines_down) =
+            run_doctor_with_probe(root, |_alias| Err("Connection refused".to_string()));
+        assert!(!ok_down, "lines: {lines_down:?}");
+        assert!(lines_down
+            .iter()
+            .any(|l| l == "[FAIL] remote mac2 (fleet-mac2): Connection refused"));
+        for forbidden in ["local.json", "tasks.json", "env.sh", "WDA-DD"] {
+            assert!(
+                !lines_down.iter().any(|l| l.contains(forbidden)),
+                "unexpected {forbidden} in {lines_down:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_doctor_host_mode_warns_on_unreachable_remote() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        run_init(root, Some("mac2"), Some("fleet-mac2")).unwrap();
+
+        let (ok_down, lines_down) =
+            run_doctor_with_probe(root, |_alias| Err("Operation timed out".to_string()));
+        assert!(ok_down, "lines: {lines_down:?}");
+        assert!(!lines_down.iter().any(|l| l.contains("caller-only")));
+        assert!(lines_down
+            .iter()
+            .any(|l| l == "[WARN] remote mac2 (fleet-mac2): Operation timed out"));
     }
 }

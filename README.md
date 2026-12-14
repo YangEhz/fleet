@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/YangEhz/fleet/main/install.sh | bas
    fleet invite alice
    ```
 
-   默认开放全部已启用任务；如需精细限权，可加 `--tasks <t1,t2>`（还支持 `--ttl <秒>` 默认 `600`、`--port <端口>`）。命令会打印一条带一次性 token 的 `fleet join ...` 指令。
+   默认开放全部已启用任务；如需精细限权，可加 `--tasks <t1,t2>`（还支持 `--ttl <秒>` 默认 `600`、`--port <端口>`、`--host <IP>` 显式指定局域网地址）。自动探测本机 IP 时会自动跳过 `198.18.0.0/15`（Clash TUN 等代理虚拟网卡）地址。命令会打印一条带一次性 token 的 `fleet join ...` 指令。
 
 2. **同事机复制粘贴接入**
 
@@ -106,17 +106,18 @@ fleet authorize <caller> <pubkey>
 
 | 子命令 | 用法 | 说明 |
 | --- | --- | --- |
+| `(无子命令) / ui` | `fleet` / `fleet ui` | 打开全屏实时交互看板（TUI），查看槽位、设备锁与运行中任务 |
 | `run` | `fleet run <task> [k=v ...]` | 按 `hosts.json` 顺序选机并派发命名任务，取回 `runtime/<jobId>/` |
 | `ask` | `fleet ask [-f <文件>] [--as <别名>] [--session <id>] [--last] [--task <任务>] "<问题>"` | 向远端 Agent 提问或带细则文档执行任务，并在本地记录对话会话 |
 | `sessions` | `fleet sessions` | 列出本地保存的 Agent 命名会话与历史会话 ID |
-| `ps` | `fleet ps` | 查看宿主机当前运行中的任务、槽位与设备锁占用情况 |
-| `stats` | `fleet stats [--since <天>] [--caller <名>]` | 统计最近任务数与耗时（默认 `--since 7`，可按 `--caller` 过滤） |
+| `ps` | `fleet ps [--plain \| --json]` | 在宿主机查看本机运行中任务、槽位与设备锁；在纯调用方（无 `local.json`）自动通过 SSH `probe` 获取远端宿主机状态（默认彩色卡片，支持 `--plain` 与 `--json`） |
+| `stats` | `fleet stats [--since <天>] [--caller <名>]` | 统计本机 `runtime/` 下的历史任务数与耗时（宿主机与纯调用方均适用，默认 `--since 7`，可按 `--caller` 过滤） |
 | `ack` | `fleet ack <jobId> <id>` | 确认执行端发起的人工步骤（`humanStep`） |
 | `list` | `fleet list` | 列出 `hosts.json` 中的候选机器 |
 | `probe` | `fleet probe` | 输出本机状态、负载、已登记任务与装机记录 JSON |
-| `doctor` | `fleet doctor` | 校验本机配置、权限、工具链与远端 SSH 连通性 |
+| `doctor` | `fleet doctor` | 自动区分宿主机与纯调用方：宿主机校验本机配置、权限、工具链与远端连通性；纯调用方直接校验 `hosts.json` 与远端 SSH 连通性 |
 | `init` | `fleet init` | 初始化工作区配置模板与调用方接入指引 |
-| `invite` | `fleet invite <caller> [--tasks <t1,t2>] [--ttl 600] [--port 0]` | 启动一次性邀请服务并生成 `fleet join` 命令（默认开放全部已启用任务） |
+| `invite` | `fleet invite <caller> [--tasks <t1,t2>] [--ttl 600] [--port 0] [--host <IP>]` | 启动一次性邀请服务并生成 `fleet join` 命令（默认开放全部已启用任务，自动跳过 `198.18.0.0/15` Clash TUN 地址，可用 `--host` 手动指定 IP） |
 | `join` | `fleet join <url>` | 按邀请链接自动配密钥、SSH、`hosts.json` 并验通 |
 | `callers` | `fleet callers` | 列出已授权的调用方及其权限 |
 | `revoke` | `fleet revoke <caller>` | 撤销指定调用方的授权与权限 |
@@ -136,10 +137,11 @@ fleet ask -f docs/login-spec.md --as login "按细则排查登录超时"
 fleet ask --as login "把重试次数改成 3 次"
 fleet ask --last "再跑一遍单测确认"
 
-# 查看本地保存的所有会话与远端运行/统计状态
+# 打开实时交互看板、查看本地会话与远端运行/统计状态
+fleet                # 或 fleet ui，打开全屏交互看板
 fleet sessions
-fleet ps
-fleet stats --since 7 --caller alice
+fleet ps             # 宿主机看本机占用，纯调用方自动 probe 远端宿主机状态；支持 --plain / --json
+fleet stats --since 7 --caller alice   # 统计本机 runtime/ 下的历史调用记录
 ```
 
 ### 常用环境变量（`fleet run`）

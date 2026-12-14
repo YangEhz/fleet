@@ -1,27 +1,62 @@
-// INPUT: crate::config（GateError, LocalConfig, PolicyConfig）；crate::runtime（count_free_slots, fleet_dir, is_pid_alive, list_busy_capabilities, read_pid_file, runtime_dir, system_metrics）；std::fs / chrono / serde_json
-// OUTPUT: run_ps, run_stats, check_caller_quota
-// POS: fleet 本机运行态监控、按人历史资源统计与按人配额门禁校验
+// INPUT: crate::archive（ssh_exec）；crate::config（parse_hosts, GateError, LocalConfig, PolicyConfig）；crate::runtime（count_free_slots, fleet_dir, is_pid_alive, list_busy_capabilities, read_pid_file, runtime_dir, system_metrics）；std::fs / std::io / chrono / serde / serde_json / unicode_width
+// OUTPUT: PsFormat, run_ps, run_ps_with_format, run_stats, check_caller_quota
+// POS: fleet 本机运行态监控（纯调用方自动远端 SSH probe）、按人历史资源统计与按人配额门禁校验
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Days, Local, NaiveDate, Utc};
-use serde_json::Value;
+use serde::Serialize;
+use serde_json::{json, Value};
+use unicode_width::UnicodeWidthStr;
 
-use crate::config::{GateError, LocalConfig, PolicyConfig};
+use crate::archive::ssh_exec;
+use crate::config::{parse_hosts, GateError, LocalConfig, PolicyConfig};
 use crate::runtime::{
     count_free_slots, fleet_dir, is_pid_alive, list_busy_capabilities, read_pid_file, runtime_dir,
     system_metrics,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PsFormat {
+    Card,
+    Plain,
+    Json,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ActiveJob {
     job_id: String,
     caller: String,
     task: String,
     capability: String,
     elapsed_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct DeviceStatus {
+    capability: &'static str,
+    label: &'static str,
+    configured: bool,
+    busy: bool,
+    status: &'static str,
+}
+
+#[derive(Debug)]
+struct PsSnapshot {
+    host: String,
+    slots_used: usize,
+    slots_max: usize,
+    avail_gb: f64,
+    load1: f64,
+    cores: u32,
+    busy: Vec<String>,
+    devices: Vec<DeviceStatus>,
+    active_jobs: Vec<ActiveJob>,
+    remote_tasks_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,50 +195,514 @@ fn collect_active_jobs(runtime: &Path, now: DateTime<Utc>) -> Vec<ActiveJob> {
     active
 }
 
-fn build_ps_lines(root: &Path, now: DateTime<Utc>) -> Result<Vec<String>, String> {
-    let local_text = fs::read_to_string(fleet_dir(root).join("local.json"))
-        .map_err(|e| format!("cannot read local.json: {e}"))?;
-    let local: LocalConfig =
-        serde_json::from_str(&local_text).map_err(|e| format!("invalid local.json: {e}"))?;
+fn build_device_statuses(
+    ios_configured: bool,
+    android_configured: bool,
+    ios_device_configured: bool,
+    android_device_configured: bool,
+    busy: &[String],
+) -> Vec<DeviceStatus> {
+    let device_defs: [(&str, &str, bool); 4] = [
+        ("ios", "iOS模拟", ios_configured),
+        ("android", "Android模拟", android_configured),
+        ("ios-device", "iOS真机", ios_device_configured),
+        ("android-device", "Android真机", android_device_configured),
+    ];
+    device_defs
+        .into_iter()
+        .map(|(cap, label, configured)| {
+            let is_busy = busy.iter().any(|b| b == cap);
+            let status = if is_busy {
+                "busy"
+            } else if configured {
+                "idle"
+            } else {
+                "unconfigured"
+            };
+            DeviceStatus {
+                capability: cap,
+                label,
+                configured,
+                busy: is_busy,
+                status,
+            }
+        })
+        .collect()
+}
 
+fn collect_ps_snapshot_from_local(
+    root: &Path,
+    local: &LocalConfig,
+    now: DateTime<Utc>,
+) -> PsSnapshot {
     let rt = runtime_dir(root);
-    let max_concurrent = normalize_max_concurrent(&local);
-    let slots_free = count_free_slots(&rt, max_concurrent);
-    let used = max_concurrent.saturating_sub(slots_free);
+    let slots_max = normalize_max_concurrent(local);
+    let slots_free = count_free_slots(&rt, slots_max);
+    let slots_used = slots_max.saturating_sub(slots_free);
     let (avail_gb, load1, cores) = system_metrics();
     let busy = list_busy_capabilities(&rt);
-    let host_name = if local.name.is_empty() {
-        "-"
+    let host = if local.name.is_empty() {
+        "-".to_string()
     } else {
-        local.name.as_str()
+        local.name.clone()
     };
 
+    let devices = build_device_statuses(
+        local.ios.is_some(),
+        local.android.is_some(),
+        local.ios_device.is_some(),
+        local.android_device.is_some(),
+        &busy,
+    );
+
+    let active_jobs = collect_active_jobs(&rt, now);
+    PsSnapshot {
+        host,
+        slots_used,
+        slots_max,
+        avail_gb,
+        load1,
+        cores,
+        busy,
+        devices,
+        active_jobs,
+        remote_tasks_count: None,
+    }
+}
+
+fn ps_snapshot_from_probe(host_name: &str, probe: &Value) -> Result<PsSnapshot, String> {
+    if !probe.is_object() {
+        return Err(format!("invalid probe payload from {host_name}"));
+    }
+    let enabled = probe
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let avail_gb = probe.get("availGB").and_then(Value::as_f64).unwrap_or(0.0);
+    let load1 = probe.get("load1").and_then(Value::as_f64).unwrap_or(0.0);
+    let cores = probe
+        .get("cores")
+        .and_then(Value::as_u64)
+        .and_then(|c| u32::try_from(c).ok())
+        .unwrap_or(0);
+    let busy: Vec<String> = probe
+        .get("busy")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let slots_free = probe
+        .get("slotsFree")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let (slots_used, slots_max) = if let Some(max) = probe.get("slotsMax").and_then(Value::as_u64) {
+        let max = max as usize;
+        (max.saturating_sub(slots_free), max)
+    } else {
+        let used = if slots_free == 0 && enabled {
+            busy.len().max(1)
+        } else {
+            busy.len()
+        };
+        (used, slots_free.saturating_add(used))
+    };
+
+    let tasks_obj = probe.get("tasks").and_then(Value::as_object);
+    let task_count = tasks_obj.map_or(0, |m| m.len());
+    let mut supported_caps: HashSet<&str> = HashSet::new();
+    if let Some(tasks) = tasks_obj {
+        for task_val in tasks.values() {
+            if let Some(cap) = task_val.get("capability").and_then(Value::as_str) {
+                supported_caps.insert(cap);
+            }
+            if let Some(also) = task_val.get("alsoLock").and_then(Value::as_array) {
+                for item in also {
+                    if let Some(cap) = item.as_str() {
+                        supported_caps.insert(cap);
+                    }
+                }
+            }
+        }
+    }
+
+    let has_cap = |cap: &str| supported_caps.contains(cap) || busy.iter().any(|b| b == cap);
+    let devices = build_device_statuses(
+        has_cap("ios"),
+        has_cap("android"),
+        has_cap("ios-device"),
+        has_cap("android-device"),
+        &busy,
+    );
+
+    Ok(PsSnapshot {
+        host: if host_name.is_empty() {
+            "-".to_string()
+        } else {
+            host_name.to_string()
+        },
+        slots_used,
+        slots_max,
+        avail_gb,
+        load1,
+        cores,
+        busy,
+        devices,
+        active_jobs: Vec::new(),
+        remote_tasks_count: Some(task_count),
+    })
+}
+
+fn probe_via_ssh(alias: &str) -> Result<Value, String> {
+    let out = ssh_exec(alias, "probe", None).map_err(|e| format!("ssh {alias}: {e}"))?;
+    if out.exit_code != 0 {
+        let err = out.stderr.trim();
+        if err.is_empty() {
+            return Err(format!("ssh {alias} probe exited with {}", out.exit_code));
+        }
+        return Err(format!("ssh {alias} probe failed: {err}"));
+    }
+    serde_json::from_slice::<Value>(&out.stdout)
+        .map_err(|e| format!("invalid probe json from {alias}: {e}"))
+}
+
+fn collect_remote_ps_snapshots_with<F>(
+    root: &Path,
+    mut probe_fn: F,
+) -> Result<Vec<PsSnapshot>, String>
+where
+    F: FnMut(&str) -> Result<Value, String>,
+{
+    let hosts_path = fleet_dir(root).join("hosts.json");
+    let text =
+        fs::read_to_string(&hosts_path).map_err(|e| format!("cannot read hosts.json: {e}"))?;
+    let hosts = parse_hosts(&text)?;
+
+    let mut remote_count = 0usize;
+    let mut snapshots = Vec::new();
+    let mut errors = Vec::new();
+
+    for host in hosts {
+        let Some(alias) = host.ssh.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        remote_count += 1;
+        match probe_fn(alias).and_then(|val| ps_snapshot_from_probe(&host.name, &val)) {
+            Ok(snap) => snapshots.push(snap),
+            Err(e) => errors.push(format!("{}: {e}", host.name)),
+        }
+    }
+
+    if remote_count == 0 {
+        return Err("no remote hosts configured in hosts.json".to_string());
+    }
+    if snapshots.is_empty() {
+        return Err(format!("failed to probe remote hosts: {}", errors.join("; ")));
+    }
+    Ok(snapshots)
+}
+
+fn remote_empty_jobs_notice(task_count: usize) -> String {
+    format!("远端宿主机状态（通过 SSH probe 获取，可用任务 {task_count} 个）")
+}
+
+fn render_ps_plain(snap: &PsSnapshot) -> Vec<String> {
     let mut lines = vec![format!(
-        "host={host_name} slots={used}/{max_concurrent} availGB={avail_gb:.1} load1={load1:.2}/{cores} busy=[{}]",
-        busy.join(",")
+        "host={} slots={}/{} availGB={:.1} load1={:.2}/{} busy=[{}]",
+        snap.host,
+        snap.slots_used,
+        snap.slots_max,
+        snap.avail_gb,
+        snap.load1,
+        snap.cores,
+        snap.busy.join(",")
     )];
 
-    let active = collect_active_jobs(&rt, now);
-    if active.is_empty() {
-        lines.push("no active jobs".to_string());
+    if snap.active_jobs.is_empty() {
+        if let Some(task_count) = snap.remote_tasks_count {
+            lines.push(remote_empty_jobs_notice(task_count));
+        } else {
+            lines.push("no active jobs".to_string());
+        }
     } else {
         lines.push(format!(
             "{:<28} {:<12} {:<20} {:<14} {}",
             "JOB_ID", "CALLER", "TASK", "CAPABILITY", "ELAPSED"
         ));
-        for job in active {
+        for job in &snap.active_jobs {
             lines.push(format!(
                 "{:<28} {:<12} {:<20} {:<14} {}s",
                 job.job_id, job.caller, job.task, job.capability, job.elapsed_secs
             ));
         }
     }
+    lines
+}
+
+fn render_ps_json(snap: &PsSnapshot) -> Result<String, String> {
+    let mut map = serde_json::Map::new();
+    map.insert("host".into(), json!(snap.host));
+    map.insert("slotsUsed".into(), json!(snap.slots_used));
+    map.insert("slotsMax".into(), json!(snap.slots_max));
+    map.insert("availGB".into(), json!(snap.avail_gb));
+    map.insert("load1".into(), json!(snap.load1));
+    map.insert("cores".into(), json!(snap.cores));
+    map.insert("busy".into(), json!(snap.busy));
+    map.insert("devices".into(), json!(snap.devices));
+    map.insert("activeJobs".into(), json!(snap.active_jobs));
+    if let Some(task_count) = snap.remote_tasks_count {
+        map.insert("remote".into(), json!(true));
+        map.insert("tasksCount".into(), json!(task_count));
+    }
+    serde_json::to_string(&Value::Object(map))
+        .map_err(|e| format!("failed to serialize ps json: {e}"))
+}
+
+fn format_slot_bar(used: usize, max: usize) -> String {
+    let bar_len = max.clamp(1, 8);
+    let filled = if max <= 8 {
+        used.min(bar_len)
+    } else if used == 0 {
+        0
+    } else {
+        ((used * bar_len) / max).max(1).min(bar_len)
+    };
+    let empty = bar_len.saturating_sub(filled);
+    format!("{}{}", "█".repeat(filled), "░".repeat(empty))
+}
+
+fn format_elapsed(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for nc in chars.by_ref() {
+                if nc.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn visible_width(s: &str) -> usize {
+    if s.contains('\x1b') {
+        strip_ansi(s).width()
+    } else {
+        s.width()
+    }
+}
+
+fn pad_right(s: &str, width: usize) -> String {
+    let w = visible_width(s);
+    if w >= width {
+        s.to_string()
+    } else {
+        format!("{s}{}", " ".repeat(width - w))
+    }
+}
+
+fn wrap_box_line(content: &str, inner_width: usize, border: &str, reset: &str) -> String {
+    let pad = inner_width.saturating_sub(visible_width(content));
+    format!(
+        "{border}│{reset} {content}{} {border}│{reset}",
+        " ".repeat(pad)
+    )
+}
+
+fn render_ps_card(snap: &PsSnapshot, color: bool) -> Vec<String> {
+    let (reset, bold, dim, cyan, bold_cyan, green, yellow, red, border) = if color {
+        (
+            "\x1b[0m",
+            "\x1b[1m",
+            "\x1b[90m",
+            "\x1b[36m",
+            "\x1b[1;36m",
+            "\x1b[32m",
+            "\x1b[33m",
+            "\x1b[31m",
+            "\x1b[36m",
+        )
+    } else {
+        ("", "", "", "", "", "", "", "", "")
+    };
+
+    let slot_color = if snap.slots_used >= snap.slots_max && snap.slots_max > 0 {
+        red
+    } else if snap.slots_used > 0 {
+        yellow
+    } else {
+        green
+    };
+    let bar = format_slot_bar(snap.slots_used, snap.slots_max);
+    let header = format!(
+        "{bold_cyan}⚡ FLEET · {}{reset}   槽位 {slot_color}[{bar}] {}/{}{reset}  {dim}│{reset}  内存 {bold}{:.1}G{reset}  {dim}│{reset}  负载 {bold}{:.2}/{}{reset}",
+        snap.host, snap.slots_used, snap.slots_max, snap.avail_gb, snap.load1, snap.cores
+    );
+
+    let dev_parts: Vec<String> = snap
+        .devices
+        .iter()
+        .map(|d| match d.status {
+            "busy" => format!("{} {yellow}🔒 占用{reset}", d.label),
+            "idle" => format!("{} {green}● 空闲{reset}", d.label),
+            _ => format!("{dim}{} ○ 未配置{reset}", d.label),
+        })
+        .collect();
+    let devices_line = format!("设备  {}", dev_parts.join("  "));
+
+    let job_lines: Vec<String> = if snap.active_jobs.is_empty() {
+        let notice = match snap.remote_tasks_count {
+            Some(task_count) => remote_empty_jobs_notice(task_count),
+            None => "当前无运行中任务（运行 fleet 进入实时交互看板）".to_string(),
+        };
+        vec![format!("{dim}{notice}{reset}")]
+    } else {
+        let caller_w = snap
+            .active_jobs
+            .iter()
+            .map(|j| visible_width(&j.caller))
+            .max()
+            .unwrap_or(0)
+            .max(6);
+        let task_w = snap
+            .active_jobs
+            .iter()
+            .map(|j| visible_width(&j.task))
+            .max()
+            .unwrap_or(0)
+            .max(10);
+        let cap_w = snap
+            .active_jobs
+            .iter()
+            .map(|j| visible_width(&j.capability))
+            .max()
+            .unwrap_or(0)
+            .max(3);
+        let elapsed_strs: Vec<String> = snap
+            .active_jobs
+            .iter()
+            .map(|j| format_elapsed(j.elapsed_secs))
+            .collect();
+        let elapsed_w = elapsed_strs
+            .iter()
+            .map(|s| visible_width(s))
+            .max()
+            .unwrap_or(0)
+            .max(3);
+
+        snap.active_jobs
+            .iter()
+            .zip(elapsed_strs)
+            .map(|(job, elapsed)| {
+                format!(
+                    "{green}● RUN{reset}  {bold}{}{reset}  {}  {cyan}{}{reset}  {yellow}{}{reset}  {dim}{}{reset}",
+                    pad_right(&job.caller, caller_w),
+                    pad_right(&job.task, task_w),
+                    pad_right(&job.capability, cap_w),
+                    pad_right(&elapsed, elapsed_w),
+                    job.job_id,
+                )
+            })
+            .collect()
+    };
+
+    let mut inner_width = visible_width(&header).max(visible_width(&devices_line));
+    for line in &job_lines {
+        inner_width = inner_width.max(visible_width(line));
+    }
+
+    let horiz = "─".repeat(inner_width + 2);
+    let mut out = Vec::with_capacity(6 + job_lines.len());
+    out.push(format!("{border}╭{horiz}╮{reset}"));
+    out.push(wrap_box_line(&header, inner_width, border, reset));
+    out.push(format!("{border}├{horiz}┤{reset}"));
+    out.push(wrap_box_line(&devices_line, inner_width, border, reset));
+    out.push(format!("{border}├{horiz}┤{reset}"));
+    for line in job_lines {
+        out.push(wrap_box_line(&line, inner_width, border, reset));
+    }
+    out.push(format!("{border}╰{horiz}╯{reset}"));
+    out
+}
+
+fn render_ps_snapshots(
+    snapshots: &[PsSnapshot],
+    fmt: PsFormat,
+    color: bool,
+) -> Result<Vec<String>, String> {
+    let mut lines = Vec::new();
+    for snap in snapshots {
+        match fmt {
+            PsFormat::Card => lines.extend(render_ps_card(snap, color)),
+            PsFormat::Plain => lines.extend(render_ps_plain(snap)),
+            PsFormat::Json => lines.push(render_ps_json(snap)?),
+        }
+    }
     Ok(lines)
 }
 
-/// 展示本机槽位、系统负载、忙碌设备及正在运行的任务，返回退出码 0（配置异常返回 4）
-pub fn run_ps(root: &Path) -> i32 {
-    match build_ps_lines(root, Utc::now()) {
+fn build_ps_lines_with_probe<F>(
+    root: &Path,
+    now: DateTime<Utc>,
+    fmt: PsFormat,
+    color: bool,
+    probe_fn: F,
+) -> Result<Vec<String>, String>
+where
+    F: FnMut(&str) -> Result<Value, String>,
+{
+    let local_path = fleet_dir(root).join("local.json");
+    let snapshots = match fs::read_to_string(&local_path) {
+        Ok(local_text) => {
+            let local: LocalConfig = serde_json::from_str(&local_text)
+                .map_err(|e| format!("invalid local.json: {e}"))?;
+            vec![collect_ps_snapshot_from_local(root, &local, now)]
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            collect_remote_ps_snapshots_with(root, probe_fn)?
+        }
+        Err(e) => return Err(format!("cannot read local.json: {e}")),
+    };
+    render_ps_snapshots(&snapshots, fmt, color)
+}
+
+fn build_ps_lines_with_format(
+    root: &Path,
+    now: DateTime<Utc>,
+    fmt: PsFormat,
+    color: bool,
+) -> Result<Vec<String>, String> {
+    build_ps_lines_with_probe(root, now, fmt, color, probe_via_ssh)
+}
+
+#[cfg(test)]
+fn build_ps_lines(root: &Path, now: DateTime<Utc>) -> Result<Vec<String>, String> {
+    build_ps_lines_with_format(root, now, PsFormat::Plain, false)
+}
+
+/// 按指定格式展示本机槽位、系统负载、设备状态及正在运行的任务（纯调用方无 local.json 时自动通过 SSH probe 获取远端宿主机状态），返回退出码 0（配置或探测异常返回 4）
+pub fn run_ps_with_format(root: &Path, fmt: PsFormat) -> i32 {
+    let color = fmt == PsFormat::Card
+        && std::io::stdout().is_terminal()
+        && std::env::var_os("NO_COLOR").map_or(true, |v| v.is_empty());
+    match build_ps_lines_with_format(root, Utc::now(), fmt, color) {
         Ok(lines) => {
             for line in lines {
                 println!("{line}");
@@ -215,6 +714,11 @@ pub fn run_ps(root: &Path) -> i32 {
             4
         }
     }
+}
+
+/// 展示本机或远端宿主机槽位、系统负载、忙碌设备及正在运行的任务（默认彩色卡片），返回退出码 0（配置或探测异常返回 4）
+pub fn run_ps(root: &Path) -> i32 {
+    run_ps_with_format(root, PsFormat::Card)
 }
 
 fn pick_top_task(counts: &HashMap<String, usize>) -> String {
@@ -867,6 +1371,114 @@ mod tests {
         assert!(!joined.contains("carol"));
         assert!(!joined.contains("dave"));
         assert_eq!(run_ps(root), 0);
+        assert_eq!(run_ps_with_format(root, PsFormat::Plain), 0);
+        assert_eq!(run_ps_with_format(root, PsFormat::Json), 0);
+    }
+
+    #[test]
+    fn run_ps_formats_card_plain_and_json() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        write_json_atomic(
+            &fleet_dir(root).join("local.json"),
+            &json!({
+                "name": "mac2",
+                "policy": {
+                    "enabled": true,
+                    "classes": ["test", "ui"],
+                    "maxConcurrent": 2
+                },
+                "ios": { "udid": "SIM-UDID-1" },
+                "android": { "serial": "emulator-5554" }
+            }),
+        )
+        .unwrap();
+
+        let now = Utc::now();
+
+        // Empty state: Card (plain & colored) and Json
+        let card_empty = build_ps_lines_with_format(root, now, PsFormat::Card, false).unwrap();
+        assert!(card_empty.first().unwrap().starts_with('╭'));
+        assert!(card_empty.last().unwrap().starts_with('╰'));
+        let card_empty_text = card_empty.join("\n");
+        assert!(!card_empty_text.contains("\x1b["));
+        assert!(card_empty_text.contains("⚡ FLEET · mac2"));
+        assert!(card_empty_text.contains("槽位 [░░] 0/2"));
+        assert!(card_empty_text.contains("iOS模拟 ● 空闲"));
+        assert!(card_empty_text.contains("Android模拟 ● 空闲"));
+        assert!(card_empty_text.contains("iOS真机 ○ 未配置"));
+        assert!(card_empty_text.contains("Android真机 ○ 未配置"));
+        assert!(card_empty_text.contains("当前无运行中任务（运行 fleet 进入实时交互看板）"));
+        // All card lines share the exact same visible width
+        let widths: Vec<usize> = card_empty.iter().map(|l| visible_width(l)).collect();
+        assert!(widths.windows(2).all(|w| w[0] == w[1]));
+
+        let json_empty = build_ps_lines_with_format(root, now, PsFormat::Json, false).unwrap();
+        assert_eq!(json_empty.len(), 1);
+        let parsed_empty: Value = serde_json::from_str(&json_empty[0]).unwrap();
+        assert_eq!(parsed_empty["host"], "mac2");
+        assert_eq!(parsed_empty["slotsUsed"], 0);
+        assert_eq!(parsed_empty["slotsMax"], 2);
+        assert_eq!(parsed_empty["devices"].as_array().unwrap().len(), 4);
+        assert_eq!(parsed_empty["devices"][0]["status"], "idle");
+        assert_eq!(parsed_empty["devices"][2]["status"], "unconfigured");
+        assert!(parsed_empty["activeJobs"].as_array().unwrap().is_empty());
+
+        // Active job + busy ios lock
+        let live_pid = std::process::id() as i32;
+        let slot1 = runtime_dir(root).join(".slot-1");
+        fs::create_dir_all(&slot1).unwrap();
+        fs::write(slot1.join("pid"), format!("{live_pid}\n")).unwrap();
+        let lock_ios = runtime_dir(root).join(".lock-ios");
+        fs::create_dir_all(&lock_ios).unwrap();
+        fs::write(lock_ios.join("pid"), format!("{live_pid}\n")).unwrap();
+
+        write_job_dir(
+            root,
+            "20261214-120000-mac2-0001",
+            Some(json!({
+                "jobId": "20261214-120000-mac2-0001",
+                "caller": "alice",
+                "task": "midscene-ios",
+                "capability": "ios",
+                "startedAt": (now - Duration::seconds(42)).to_rfc3339()
+            })),
+            Some(live_pid),
+            None,
+        );
+
+        let card_colored = build_ps_lines_with_format(root, now, PsFormat::Card, true).unwrap();
+        let card_colored_text = card_colored.join("\n");
+        assert!(card_colored_text.contains("\x1b["));
+        let stripped = strip_ansi(&card_colored_text);
+        assert!(stripped.contains("槽位 [█░] 1/2"));
+        assert!(stripped.contains("iOS模拟 🔒 占用"));
+        assert!(stripped.contains("Android模拟 ● 空闲"));
+        assert!(stripped.contains("● RUN"));
+        assert!(stripped.contains("alice"));
+        assert!(stripped.contains("midscene-ios"));
+        assert!(stripped.contains("42s"));
+        assert!(stripped.contains("20261214-120000-mac2-0001"));
+        let colored_widths: Vec<usize> = card_colored.iter().map(|l| visible_width(l)).collect();
+        assert!(colored_widths.windows(2).all(|w| w[0] == w[1]));
+
+        let plain_active = build_ps_lines_with_format(root, now, PsFormat::Plain, false).unwrap();
+        assert!(plain_active[0].starts_with("host=mac2 slots=1/2 "));
+        assert!(plain_active[0].contains("busy=[ios]"));
+        assert!(plain_active.join("\n").contains("20261214-120000-mac2-0001"));
+
+        let json_active = build_ps_lines_with_format(root, now, PsFormat::Json, false).unwrap();
+        assert_eq!(json_active.len(), 1);
+        let parsed_active: Value = serde_json::from_str(&json_active[0]).unwrap();
+        assert_eq!(parsed_active["slotsUsed"], 1);
+        assert_eq!(parsed_active["slotsMax"], 2);
+        assert_eq!(parsed_active["busy"], json!(["ios"]));
+        assert_eq!(parsed_active["devices"][0]["status"], "busy");
+        assert_eq!(parsed_active["activeJobs"][0]["jobId"], "20261214-120000-mac2-0001");
+        assert_eq!(parsed_active["activeJobs"][0]["caller"], "alice");
+        assert_eq!(parsed_active["activeJobs"][0]["task"], "midscene-ios");
+        assert_eq!(parsed_active["activeJobs"][0]["capability"], "ios");
+        assert_eq!(parsed_active["activeJobs"][0]["elapsedSecs"], 42);
     }
 
     #[test]
@@ -1004,5 +1616,193 @@ mod tests {
             vec!["no completed jobs for caller nobody (last 7 days)"]
         );
         assert_eq!(run_stats(root, 7, Some("bob")), 0);
+    }
+
+    #[test]
+    fn remote_ps_renders_card_plain_and_json_without_local_json() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        write_json_atomic(
+            &fleet_dir(root).join("hosts.json"),
+            &json!([
+                { "name": "mac2", "ssh": "fleet-mac2" }
+            ]),
+        )
+        .unwrap();
+
+        let probe_fn = |alias: &str| -> Result<Value, String> {
+            assert_eq!(alias, "fleet-mac2");
+            Ok(json!({
+                "enabled": true,
+                "availGB": 42.5,
+                "load1": 1.25,
+                "cores": 10,
+                "busy": ["ios"],
+                "slotsFree": 1,
+                "tasks": {
+                    "prepare-ios": { "class": "prepare", "capability": "ios", "timeoutSecs": 1800 },
+                    "midscene-ios": { "class": "ui", "capability": "ios", "timeoutSecs": 1800 },
+                    "midscene-android": { "class": "ui", "capability": "android", "timeoutSecs": 1800 },
+                    "agy": { "class": "caller-code", "timeoutSecs": 3600 }
+                }
+            }))
+        };
+
+        let snaps = collect_remote_ps_snapshots_with(root, probe_fn).unwrap();
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].host, "mac2");
+        assert_eq!(snaps[0].slots_used, 1);
+        assert_eq!(snaps[0].slots_max, 2);
+        assert_eq!(snaps[0].remote_tasks_count, Some(4));
+
+        let now = Utc::now();
+
+        // Card (no color & color)
+        let card_lines =
+            build_ps_lines_with_probe(root, now, PsFormat::Card, false, probe_fn).unwrap();
+        let card_text = card_lines.join("\n");
+        assert!(card_lines.first().unwrap().starts_with('╭'));
+        assert!(card_lines.last().unwrap().starts_with('╰'));
+        assert!(card_text.contains("⚡ FLEET · mac2"));
+        assert!(card_text.contains("槽位 [█░] 1/2"));
+        assert!(card_text.contains("内存 42.5G"));
+        assert!(card_text.contains("负载 1.25/10"));
+        assert!(card_text.contains("iOS模拟 🔒 占用"));
+        assert!(card_text.contains("Android模拟 ● 空闲"));
+        assert!(card_text.contains("iOS真机 ○ 未配置"));
+        assert!(card_text.contains("Android真机 ○ 未配置"));
+        assert!(card_text.contains("远端宿主机状态（通过 SSH probe 获取，可用任务 4 个）"));
+        let widths: Vec<usize> = card_lines.iter().map(|l| visible_width(l)).collect();
+        assert!(widths.windows(2).all(|w| w[0] == w[1]));
+
+        let card_colored =
+            build_ps_lines_with_probe(root, now, PsFormat::Card, true, probe_fn).unwrap();
+        assert!(card_colored.join("\n").contains("\x1b["));
+        let colored_widths: Vec<usize> = card_colored.iter().map(|l| visible_width(l)).collect();
+        assert!(colored_widths.windows(2).all(|w| w[0] == w[1]));
+
+        // Plain
+        let plain_lines =
+            build_ps_lines_with_probe(root, now, PsFormat::Plain, false, probe_fn).unwrap();
+        assert_eq!(
+            plain_lines[0],
+            "host=mac2 slots=1/2 availGB=42.5 load1=1.25/10 busy=[ios]"
+        );
+        assert_eq!(
+            plain_lines[1],
+            "远端宿主机状态（通过 SSH probe 获取，可用任务 4 个）"
+        );
+
+        // Json
+        let json_lines =
+            build_ps_lines_with_probe(root, now, PsFormat::Json, false, probe_fn).unwrap();
+        assert_eq!(json_lines.len(), 1);
+        let parsed: Value = serde_json::from_str(&json_lines[0]).unwrap();
+        assert_eq!(parsed["host"], "mac2");
+        assert_eq!(parsed["slotsUsed"], 1);
+        assert_eq!(parsed["slotsMax"], 2);
+        assert_eq!(parsed["availGB"], 42.5);
+        assert_eq!(parsed["load1"], 1.25);
+        assert_eq!(parsed["cores"], 10);
+        assert_eq!(parsed["busy"], json!(["ios"]));
+        assert_eq!(parsed["devices"][0]["status"], "busy");
+        assert_eq!(parsed["devices"][1]["status"], "idle");
+        assert_eq!(parsed["devices"][2]["status"], "unconfigured");
+        assert_eq!(parsed["devices"][3]["status"], "unconfigured");
+        assert!(parsed["activeJobs"].as_array().unwrap().is_empty());
+        assert_eq!(parsed["remote"], true);
+        assert_eq!(parsed["tasksCount"], 4);
+    }
+
+    #[test]
+    fn remote_ps_handles_missing_hosts_or_probe_errors_without_local_json_error() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+
+        // Neither local.json nor hosts.json -> must mention hosts.json, never local.json
+        let err_no_hosts =
+            build_ps_lines_with_probe(root, Utc::now(), PsFormat::Plain, false, |_| {
+                unreachable!("should not probe without hosts.json")
+            })
+            .unwrap_err();
+        assert!(err_no_hosts.contains("hosts.json"));
+        assert!(!err_no_hosts.contains("local.json"));
+
+        // hosts.json with two hosts: one fails, one succeeds -> succeeds with available host
+        write_json_atomic(
+            &fleet_dir(root).join("hosts.json"),
+            &json!([
+                { "name": "offline-box", "ssh": "fleet-offline" },
+                { "name": "mac2", "ssh": "fleet-mac2" }
+            ]),
+        )
+        .unwrap();
+        let partial = collect_remote_ps_snapshots_with(root, |alias| {
+            if alias == "fleet-offline" {
+                Err("connection refused".to_string())
+            } else {
+                Ok(json!({
+                    "enabled": true,
+                    "availGB": 32.0,
+                    "load1": 0.5,
+                    "cores": 8,
+                    "busy": [],
+                    "slotsFree": 2,
+                    "tasks": {}
+                }))
+            }
+        })
+        .unwrap();
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].host, "mac2");
+        assert_eq!(partial[0].slots_used, 0);
+        assert_eq!(partial[0].slots_max, 2);
+
+        // All fail -> returns probe error, never local.json error
+        let err_all_fail = collect_remote_ps_snapshots_with(root, |alias| {
+            Err(format!("timeout probing {alias}"))
+        })
+        .unwrap_err();
+        assert!(err_all_fail.contains("failed to probe remote hosts"));
+        assert!(!err_all_fail.contains("local.json"));
+    }
+
+    #[test]
+    fn run_stats_works_without_local_json_for_pure_caller() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let now = Utc::now();
+
+        // Pure caller with no local.json and no runtime dir yet
+        assert_eq!(
+            build_stats_lines(root, 7, None, now),
+            vec!["no completed jobs (last 7 days)"]
+        );
+        assert_eq!(run_stats(root, 7, None), 0);
+
+        // Pure caller with dispatched job result fetched to runtime/<jobId>/result.json
+        write_job_dir(
+            root,
+            "20261214-120000-mac2-0001",
+            None,
+            None,
+            Some(json!({
+                "jobId": "20261214-120000-mac2-0001",
+                "caller": "kai",
+                "task": "midscene-ios",
+                "exitCode": 0,
+                "startedAt": (now - Duration::seconds(180)).to_rfc3339(),
+                "endedAt": (now - Duration::seconds(60)).to_rfc3339()
+            })),
+        );
+
+        let lines = build_stats_lines(root, 7, None, now);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("CALLER"));
+        assert!(lines[0].contains("TOP_TASK"));
+        assert!(lines[1].contains("kai"));
+        assert!(lines[1].contains("2.0"));
+        assert!(lines[1].contains("midscene-ios"));
+        assert_eq!(run_stats(root, 7, None), 0);
     }
 }

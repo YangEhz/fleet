@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -95,17 +95,115 @@ fn detect_local_hostname() -> String {
     "local".to_string()
 }
 
+fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
+    if ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+    {
+        return false;
+    }
+    let octets = ip.octets();
+    // 拒绝 Clash / 代理 TUN 虚拟网段 198.18.0.0/15
+    !(octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+}
+
+fn extract_inet_ipv4_candidates(output: &str) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let mut tokens = line.split_whitespace();
+        while let Some(tok) = tokens.next() {
+            if tok == "inet" {
+                if let Some(raw_ip) = tokens.next() {
+                    let cleaned = raw_ip.strip_prefix("addr:").unwrap_or(raw_ip);
+                    let ip_part = cleaned.split('/').next().unwrap_or(cleaned);
+                    if let Ok(ip) = ip_part.parse::<Ipv4Addr>() {
+                        out.push(ip);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn pick_best_lan_ipv4(candidates: &[Ipv4Addr]) -> Option<String> {
+    if let Some(ip) = candidates
+        .iter()
+        .copied()
+        .find(|ip| is_usable_lan_ipv4(*ip) && ip.is_private())
+    {
+        return Some(ip.to_string());
+    }
+    candidates
+        .iter()
+        .copied()
+        .find(|ip| is_usable_lan_ipv4(*ip))
+        .map(|ip| ip.to_string())
+}
+
 fn detect_lan_ip() -> String {
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
         if sock.connect("8.8.8.8:80").is_ok() {
             if let Ok(addr) = sock.local_addr() {
-                let ip = addr.ip();
-                if !ip.is_unspecified() {
-                    return ip.to_string();
+                if let IpAddr::V4(v4) = addr.ip() {
+                    if is_usable_lan_ipv4(v4) {
+                        return v4.to_string();
+                    }
                 }
             }
         }
     }
+
+    #[cfg(target_os = "macos")]
+    {
+        for iface in ["en0", "en1", "en2", "en3", "en4", "en5"] {
+            if let Ok(out) = Command::new("/usr/sbin/ipconfig")
+                .args(["getifaddr", iface])
+                .stdin(Stdio::null())
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout);
+                    if let Ok(ip) = s.trim().parse::<Ipv4Addr>() {
+                        if is_usable_lan_ipv4(ip) {
+                            return ip.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Ok(out) = Command::new("ip")
+        .args(["-4", "-o", "addr", "show"])
+        .stdin(Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            let candidates = extract_inet_ipv4_candidates(&String::from_utf8_lossy(&out.stdout));
+            if let Some(ip) = pick_best_lan_ipv4(&candidates) {
+                return ip;
+            }
+        }
+    }
+
+    for cmd in ["ifconfig", "/sbin/ifconfig"] {
+        if let Ok(out) = Command::new(cmd).stdin(Stdio::null()).output() {
+            if out.status.success() {
+                let candidates =
+                    extract_inet_ipv4_candidates(&String::from_utf8_lossy(&out.stdout));
+                if let Some(ip) = pick_best_lan_ipv4(&candidates) {
+                    return ip;
+                }
+                break;
+            }
+        }
+    }
+
     "127.0.0.1".to_string()
 }
 
@@ -1057,7 +1155,14 @@ pub fn run_invite(
     tasks_opt: Option<&str>,
     ttl_secs: u64,
     port: u16,
+    host_opt: Option<&str>,
 ) -> i32 {
+    if let Some(h) = host_opt {
+        if !is_safe_ssh_token(h, 255) {
+            eprintln!("invite: invalid host '{h}'");
+            return 2;
+        }
+    }
     let home = match default_home_dir() {
         Ok(h) => h,
         Err(e) => {
@@ -1073,7 +1178,7 @@ pub fn run_invite(
         "0.0.0.0",
         port,
         &home,
-        None,
+        host_opt,
         Some(Path::new(HOST_ED25519_PUB_PATH)),
         |_| {},
     )
@@ -1917,8 +2022,13 @@ mod tests {
         let home = TempDir::new().unwrap();
         write_host_fixtures(ws.path());
 
-        assert_eq!(run_invite(ws.path(), "local", None, 1, 0), 2);
-        assert_eq!(run_invite(ws.path(), "unnamed", None, 1, 0), 2);
+        assert_eq!(run_invite(ws.path(), "local", None, 1, 0, None), 2);
+        assert_eq!(run_invite(ws.path(), "unnamed", None, 1, 0, None), 2);
+        assert_eq!(
+            run_invite(ws.path(), "alice", None, 1, 0, Some("bad host")),
+            2
+        );
+        assert_eq!(run_invite(ws.path(), "alice", None, 1, 0, Some("")), 2);
         assert_eq!(run_revoke(ws.path(), "local"), 2);
 
         let code = invite_with_opts(
@@ -2291,5 +2401,40 @@ mod tests {
             assert_eq!(handle.join().unwrap(), 4);
             assert_eq!(fs::read(&local_path).unwrap(), original_local);
         }
+    }
+
+    #[test]
+    fn usable_lan_ipv4_rejects_clash_tun_and_special_ranges() {
+        for rejected in [
+            "198.18.0.1",
+            "198.19.255.254",
+            "127.0.0.1",
+            "169.254.1.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+        ] {
+            let ip: Ipv4Addr = rejected.parse().unwrap();
+            assert!(!is_usable_lan_ipv4(ip), "expected {rejected} to be rejected");
+        }
+
+        for accepted in ["192.168.5.207", "10.0.0.5", "172.16.1.1"] {
+            let ip: Ipv4Addr = accepted.parse().unwrap();
+            assert!(is_usable_lan_ipv4(ip), "expected {accepted} to be accepted");
+        }
+
+        let ifconfig_sample = "\
+lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+\tinet 127.0.0.1 netmask 0xff000000
+utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
+\tinet 198.18.0.1 --> 198.18.0.1 netmask 0xffff0000
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.5.207 netmask 0xffffff00 broadcast 192.168.5.255
+";
+        let candidates = extract_inet_ipv4_candidates(ifconfig_sample);
+        assert_eq!(
+            pick_best_lan_ipv4(&candidates).as_deref(),
+            Some("192.168.5.207")
+        );
     }
 }

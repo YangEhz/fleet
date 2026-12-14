@@ -15,7 +15,7 @@ description: 需要在另一台机器上编译装机或跑 Midscene 验收（iOS
 
 ## 新同事接入（2 步）
 
-1. **宿主机**：`fleet invite alice`（默认开放全部已启用任务；可选 `--tasks <t1,t2>` 精细限权）
+1. **宿主机**：`fleet invite alice`（默认开放全部已启用任务；可选 `--tasks <t1,t2>` 精细限权、`--host <IP>` 手动指定地址，默认自动探测并跳过 `198.18.0.0/15` Clash TUN 虚拟地址）
 2. **同事机**：复制粘贴 `fleet join http://<ip>:<port>/join/<token>`（自动配密钥、SSH、`hosts.json` 并验通，宿主机弹 macOS 通知）
 
 查看已授权调用方或撤销权限：
@@ -33,7 +33,7 @@ fleet revoke <caller>
 
 ## 怎么用
 
-先确认环境就绪：
+先确认环境就绪（`fleet doctor` 会自动区分宿主机与纯调用方：纯调用方直接校验 `hosts.json` 与远端 SSH 连通性，不要求本地存在 `local.json`）：
 
 ```bash
 fleet doctor
@@ -62,11 +62,12 @@ fleet doctor
 ### 2. 远端 Agent 对话与状态 / 配额查看
 
 ```bash
+fleet                                          # 或 fleet ui，打开全屏实时交互看板
 fleet ask -f spec.md --as feat1 "按细则实现"   # 带细则文档并命名会话（默认 task=agy）
 fleet ask --as feat1 "继续补单测"              # 按别名续接（也可用 --session <id> 或 --last）
 fleet sessions                                 # 查看本地命名会话列表
-fleet ps                                       # 查看宿主机运行中任务与槽位/设备锁
-fleet stats --since 7 --caller alice           # 统计近 7 天任务次数与耗时
+fleet ps                                       # 宿主机看本机占用，纯调用方自动 SSH probe 远端宿主机状态（支持 --plain / --json）
+fleet stats --since 7 --caller alice           # 统计本机 runtime/ 下的历史调用记录（纯调用方与宿主机均适用）
 fleet update --check                           # 检查（或去掉 --check 升级）fleet 版本
 ```
 
