@@ -1,10 +1,10 @@
 // INPUT: FLEET_REPO, FLEET_NO_UPDATE_CHECK, env!("CARGO_PKG_VERSION"), <root>/runtime/.update-check.json, GitHub Releases API
-// OUTPUT: pub fn parse_semver, pub fn is_newer, pub fn detect_target, pub fn sha256_hex, pub fn run_update, pub fn maybe_print_update_notice
+// OUTPUT: pub fn parse_semver, pub fn is_newer, pub fn detect_target, pub fn sha256_hex, pub fn run_update, pub fn maybe_print_update_notice, pub fn cached_newer_version
 // POS: CLI 自更新（fleet update [--check]）与 24 小时自动版本检查提醒
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flate2::read::GzDecoder;
@@ -21,6 +21,7 @@ const MAX_API_BYTES: u64 = 1024 * 1024;
 const MAX_SHA256_BYTES: u64 = 4096;
 const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_SKILL_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct UpdateCheckCache {
@@ -240,13 +241,41 @@ pub fn run_update(check_only: bool) -> i32 {
         }
     };
 
-    if let Err(e) = extract_binary_and_atomic_replace(&tar_bytes, &expected_hex, &exe_path) {
-        eprintln!("update: {e}");
-        return 4;
-    }
+    let skill_bytes = match extract_binary_and_atomic_replace(&tar_bytes, &expected_hex, &exe_path) {
+        Ok(skill) => skill,
+        Err(e) => {
+            eprintln!("update: {e}");
+            return 4;
+        }
+    };
 
     println!("fleet 已升级到 {latest}（原版本 v{current}）");
+
+    if let Some(bytes) = skill_bytes {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            if let Some(dest) = sync_skill_md(&home, &bytes) {
+                println!("Updated Agent skill: {}", dest.display());
+            }
+        }
+    }
+
     0
+}
+
+/// Read `<root>/runtime/.update-check.json` without network I/O and return a newer version with `v` prefix.
+pub fn cached_newer_version(root: &Path) -> Option<String> {
+    let cache_path = root.join("runtime").join(".update-check.json");
+    let cached = read_update_cache(&cache_path)?;
+    let latest = cached.latest?;
+    let trimmed = latest.trim();
+    if !is_newer(env!("CARGO_PKG_VERSION"), trimmed) {
+        return None;
+    }
+    if trimmed.starts_with('v') {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("v{trimmed}"))
+    }
 }
 
 /// Check cached update status (max once per 24h) and print notice to stderr if a newer release exists.
@@ -417,19 +446,68 @@ fn parse_sha256_file(contents: &str) -> Result<String, String> {
     Ok(token.to_ascii_lowercase())
 }
 
-fn is_top_level_fleet(path: &Path) -> bool {
+fn is_top_level_file(path: &Path, expected: &str) -> bool {
     let mut comps = path.components().filter(|c| *c != Component::CurDir);
     matches!(
         (comps.next(), comps.next()),
-        (Some(Component::Normal(name)), None) if name == "fleet"
+        (Some(Component::Normal(name)), None) if name == expected
     )
+}
+
+fn read_entry_bounded<R: Read>(
+    reader: R,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    reader
+        .take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取 {label} 失败: {e}"))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!("{label} 超过大小上限 ({max_bytes} bytes)"));
+    }
+    Ok(buf)
+}
+
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn sync_skill_md(home: &Path, skill_bytes: &[u8]) -> Option<PathBuf> {
+    if !home.join(".claude").is_dir() {
+        return None;
+    }
+
+    let skill_dir = home.join(".claude").join("skills").join("fleet");
+    let dest_path = skill_dir.join("SKILL.md");
+
+    if is_symlink(&skill_dir) || is_symlink(&dest_path) {
+        return None;
+    }
+
+    fs::create_dir_all(&skill_dir).ok()?;
+
+    let tmp_path = skill_dir.join(format!("SKILL.md.tmp.{}", std::process::id()));
+    if fs::write(&tmp_path, skill_bytes).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return None;
+    }
+    if fs::rename(&tmp_path, &dest_path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return None;
+    }
+
+    Some(dest_path)
 }
 
 fn extract_binary_and_atomic_replace(
     tar_gz_bytes: &[u8],
     expected_sha256: &str,
     target_exe: &Path,
-) -> Result<(), String> {
+) -> Result<Option<Vec<u8>>, String> {
     let actual_hex = sha256_hex(tar_gz_bytes);
     let expected_lower = expected_sha256.to_ascii_lowercase();
     if actual_hex != expected_lower {
@@ -445,6 +523,7 @@ fn extract_binary_and_atomic_replace(
         .map_err(|e| format!("解压归档失败: {e}"))?;
 
     let mut binary_bytes: Option<Vec<u8>> = None;
+    let mut skill_bytes: Option<Vec<u8>> = None;
     for entry_res in entries {
         let mut entry = entry_res.map_err(|e| format!("读取归档条目失败: {e}"))?;
         if entry.header().entry_type() != EntryType::Regular {
@@ -453,18 +532,16 @@ fn extract_binary_and_atomic_replace(
         let path = entry
             .path()
             .map_err(|e| format!("归档路径无效: {e}"))?;
-        if is_top_level_fleet(&path) {
-            let mut buf = Vec::new();
-            let mut limited = (&mut entry).take(MAX_BINARY_BYTES + 1);
-            limited
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("读取 fleet 二进制失败: {e}"))?;
-            if buf.len() as u64 > MAX_BINARY_BYTES {
-                return Err(format!(
-                    "fleet 二进制超过大小上限 ({MAX_BINARY_BYTES} bytes)"
-                ));
-            }
-            binary_bytes = Some(buf);
+        if binary_bytes.is_none() && is_top_level_file(&path, "fleet") {
+            binary_bytes = Some(read_entry_bounded(
+                &mut entry,
+                MAX_BINARY_BYTES,
+                "fleet 二进制",
+            )?);
+        } else if skill_bytes.is_none() && is_top_level_file(&path, "SKILL.md") {
+            skill_bytes = Some(read_entry_bounded(&mut entry, MAX_SKILL_BYTES, "SKILL.md")?);
+        }
+        if binary_bytes.is_some() && skill_bytes.is_some() {
             break;
         }
     }
@@ -514,7 +591,7 @@ fn extract_binary_and_atomic_replace(
         ));
     }
 
-    Ok(())
+    Ok(skill_bytes)
 }
 
 #[cfg(test)]
@@ -734,5 +811,157 @@ mod tests {
         });
         assert!(err_buf.is_empty());
         assert!(!cache_path.exists());
+    }
+
+    #[test]
+    fn cached_newer_version_cases() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let cache_path = root.join("runtime").join(".update-check.json");
+
+        // Missing file -> None
+        assert_eq!(cached_newer_version(root), None);
+
+        // Newer version with v prefix -> Some("v9.9.9")
+        write_update_cache_atomic(
+            &cache_path,
+            &UpdateCheckCache {
+                checked_at: 100,
+                latest: Some("v9.9.9".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(cached_newer_version(root), Some("v9.9.9".to_string()));
+
+        // Newer version without v prefix -> adds v prefix
+        write_update_cache_atomic(
+            &cache_path,
+            &UpdateCheckCache {
+                checked_at: 100,
+                latest: Some("9.9.9".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(cached_newer_version(root), Some("v9.9.9".to_string()));
+
+        // Same version -> None
+        write_update_cache_atomic(
+            &cache_path,
+            &UpdateCheckCache {
+                checked_at: 100,
+                latest: Some(format!("v{}", env!("CARGO_PKG_VERSION"))),
+            },
+        )
+        .unwrap();
+        assert_eq!(cached_newer_version(root), None);
+
+        // Older version -> None
+        write_update_cache_atomic(
+            &cache_path,
+            &UpdateCheckCache {
+                checked_at: 100,
+                latest: Some("v0.0.1".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(cached_newer_version(root), None);
+
+        // Missing latest field -> None
+        write_update_cache_atomic(
+            &cache_path,
+            &UpdateCheckCache {
+                checked_at: 100,
+                latest: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(cached_newer_version(root), None);
+    }
+
+    #[test]
+    fn extract_binary_and_optional_skill_md() {
+        let dir = tempdir().unwrap();
+        let exe_path = dir.path().join("fleet");
+        fs::write(&exe_path, b"old").unwrap();
+
+        let no_skill = build_tar_gz(&[("fleet", EntryType::Regular, b"bin-1")]);
+        let sha1 = sha256_hex(&no_skill);
+        assert_eq!(
+            extract_binary_and_atomic_replace(&no_skill, &sha1, &exe_path).unwrap(),
+            None
+        );
+
+        let with_skill = build_tar_gz(&[
+            ("fleet", EntryType::Regular, b"bin-2"),
+            ("nested/SKILL.md", EntryType::Regular, b"nested-skill"),
+            ("SKILL.md", EntryType::Regular, b"top-level-skill"),
+        ]);
+        let sha2 = sha256_hex(&with_skill);
+        assert_eq!(
+            extract_binary_and_atomic_replace(&with_skill, &sha2, &exe_path).unwrap(),
+            Some(b"top-level-skill".to_vec())
+        );
+        assert_eq!(fs::read(&exe_path).unwrap(), b"bin-2");
+    }
+
+    #[test]
+    fn sync_skill_md_writes_updates_and_preserves_symlinks() {
+        // Without .claude directory -> skips cleanly
+        let no_claude_dir = tempdir().unwrap();
+        assert_eq!(sync_skill_md(no_claude_dir.path(), b"v1"), None);
+        assert!(!no_claude_dir.path().join(".claude").exists());
+
+        // With .claude directory -> creates and updates regular SKILL.md
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        fs::create_dir(home.join(".claude")).unwrap();
+
+        let dest = sync_skill_md(home, b"skill-v1").unwrap();
+        assert_eq!(dest, home.join(".claude/skills/fleet/SKILL.md"));
+        assert_eq!(fs::read(&dest).unwrap(), b"skill-v1");
+
+        let dest2 = sync_skill_md(home, b"skill-v2").unwrap();
+        assert_eq!(dest2, dest);
+        assert_eq!(fs::read(&dest).unwrap(), b"skill-v2");
+        let tmp_path = home
+            .join(".claude/skills/fleet")
+            .join(format!("SKILL.md.tmp.{}", std::process::id()));
+        assert!(!tmp_path.exists());
+
+        // Symlinked SKILL.md -> skips and keeps symlink + target untouched
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let target_file = home.join("real-skill.md");
+            fs::write(&target_file, b"managed-by-symlink").unwrap();
+            fs::remove_file(&dest).unwrap();
+            symlink(&target_file, &dest).unwrap();
+
+            assert_eq!(sync_skill_md(home, b"overwrite-attempt"), None);
+            assert!(fs::symlink_metadata(&dest)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(fs::read(&target_file).unwrap(), b"managed-by-symlink");
+
+            // Symlinked skill_dir -> skips and keeps directory symlink + target untouched
+            let target_dir = home.join("real-skill-dir");
+            fs::create_dir(&target_dir).unwrap();
+            fs::write(target_dir.join("SKILL.md"), b"dir-symlink-target").unwrap();
+            let skill_dir = home.join(".claude/skills/fleet");
+            fs::remove_dir_all(&skill_dir).unwrap();
+            symlink(&target_dir, &skill_dir).unwrap();
+
+            assert_eq!(sync_skill_md(home, b"overwrite-attempt"), None);
+            assert!(fs::symlink_metadata(&skill_dir)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(
+                fs::read(target_dir.join("SKILL.md")).unwrap(),
+                b"dir-symlink-target"
+            );
+        }
     }
 }

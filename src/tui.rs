@@ -1,4 +1,4 @@
-// INPUT: crate::{config, runtime}; std::{fs, io, path, process, time}; chrono, crossterm, ratatui, serde, serde_json, unicode_width
+// INPUT: crate::{config, runtime, update}; std::{fs, io, path, process, time}; chrono, crossterm, ratatui, serde, serde_json, unicode_width
 // OUTPUT: pub fn run_tui(root: &Path) -> i32
 // POS: fleet 全屏交互式 TUI 看板（实时监控、同事与限额、会话列表、资源统计及 TestBackend 单元测试）
 
@@ -323,6 +323,7 @@ struct Snapshot {
     stats_30d: Vec<StatsRow>,
     stats_all: Vec<StatsRow>,
     config_error: Option<String>,
+    update_available: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1001,6 +1002,7 @@ fn load_snapshot_at(root: &Path, now: DateTime<Utc>) -> Snapshot {
         stats_30d: finalize_stats(stats_30d_acc),
         stats_all: finalize_stats(stats_all_acc),
         config_error,
+        update_available: crate::update::cached_newer_version(root),
     }
 }
 
@@ -1416,7 +1418,7 @@ impl App {
             ("● 正常", COLOR_GREEN, BG_BADGE_OK)
         };
 
-        let left_title = Line::from(vec![
+        let mut left_spans = vec![
             Span::styled(
                 format!(" ⚡ FLEET · {} ", s.host_name),
                 Style::default()
@@ -1427,8 +1429,18 @@ impl App {
                 format!("(v{}) ", env!("CARGO_PKG_VERSION")),
                 Style::default().fg(FG_MUTED),
             ),
-        ])
-        .left_aligned();
+        ];
+        if let Some(ref ver) = s.update_available {
+            left_spans.push(Span::styled(
+                format!(" ↑ {ver} 可更新 "),
+                Style::default()
+                    .fg(COLOR_PURPLE)
+                    .bg(BG_BADGE_ACTIVE)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            left_spans.push(Span::raw(" "));
+        }
+        let left_title = Line::from(left_spans).left_aligned();
 
         let right_title = Line::from(vec![
             Span::styled(" 槽位 ", Style::default().fg(FG_MUTED)),
@@ -2701,5 +2713,24 @@ mod tests {
         assert!(resolve_job_dir(tmp.path(), "../outside").is_none());
         assert!(delete_history_job_dir(tmp.path(), ".slot-1").is_err());
         assert!(rt.join(".slot-1").exists());
+    }
+
+    #[test]
+    fn renders_update_badge_when_cached_newer_version_exists() {
+        let tmp = TempDir::new().unwrap();
+        let rt = runtime_dir(tmp.path());
+        fs::create_dir_all(&rt).unwrap();
+        write_json_atomic(
+            &rt.join(".update-check.json"),
+            &json!({
+                "checkedAt": 9999999999u64,
+                "latest": "v9.9.9"
+            }),
+        )
+        .unwrap();
+
+        let mut app = App::new(tmp.path());
+        let rendered = render_to_string(&mut app, 120, 36);
+        assert!(rendered.contains("↑ v9.9.9 可更新"));
     }
 }
