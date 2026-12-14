@@ -1,4 +1,4 @@
-// INPUT: clap CLI 参数（--root 与子命令 run / ack / list / probe / gate / execute / cancel / authorize / doctor / init / invite / join / callers / revoke / update）
+// INPUT: clap CLI 参数（--root 与子命令 run / ask / sessions / ps / stats / ack / list / probe / gate / execute / cancel / authorize / doctor / init / invite / join / callers / revoke / update）
 // OUTPUT: 二进制入口 main，将各子命令路由到对应模块并以协议退出码（0/1/2/3/4）退出
 // POS: fleet 统一 CLI 二进制入口
 
@@ -7,10 +7,12 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand};
 
 use fleet::archive::{run_doctor, run_init};
+use fleet::ask::{run_ask, run_sessions, AskOptions};
 use fleet::dispatch::{run_ack, run_dispatch, run_list};
 use fleet::executor::{run_cancel, run_execute};
 use fleet::gate::run_gate;
 use fleet::invite::{run_callers, run_invite, run_join, run_revoke};
+use fleet::monitor::{run_ps, run_stats};
 use fleet::runtime::{build_probe_json, format_authorized_key_line, resolve_root};
 use fleet::update::{maybe_print_update_notice, run_update};
 
@@ -36,6 +38,32 @@ enum Commands {
         task: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         pairs: Vec<String>,
+    },
+    /// Ask a remote agent with optional spec file and local session tracking
+    Ask {
+        #[arg(default_value = "")]
+        prompt: String,
+        #[arg(short = 'f', long = "file")]
+        file: Option<PathBuf>,
+        #[arg(long = "as")]
+        alias: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        last: bool,
+        #[arg(long, default_value = "agy")]
+        task: String,
+    },
+    /// List locally saved agent sessions
+    Sessions,
+    /// Show active jobs, slots, and device locks
+    Ps,
+    /// Show recent job statistics
+    Stats {
+        #[arg(long, default_value_t = 7)]
+        since: u64,
+        #[arg(long)]
+        caller: Option<String>,
     },
     /// Acknowledge a waiting human step for a running job
     Ack { job_id: String, id: String },
@@ -108,6 +136,27 @@ enum Commands {
 fn dispatch_cli(root: &Path, command: Commands) -> i32 {
     match command {
         Commands::Run { task, pairs } => run_dispatch(root, &task, &pairs),
+        Commands::Ask {
+            prompt,
+            file,
+            alias,
+            session,
+            last,
+            task,
+        } => run_ask(
+            root,
+            &AskOptions {
+                prompt,
+                file,
+                alias,
+                session,
+                last,
+                task,
+            },
+        ),
+        Commands::Sessions => run_sessions(root),
+        Commands::Ps => run_ps(root),
+        Commands::Stats { since, caller } => run_stats(root, since, caller.as_deref()),
         Commands::Ack { job_id, id } => run_ack(root, &job_id, &id),
         Commands::List => run_list(root),
         Commands::Probe { caller } => match build_probe_json(root, &caller) {
@@ -202,6 +251,10 @@ fn should_check_update(cmd: &Commands) -> bool {
     matches!(
         cmd,
         Commands::Run { .. }
+            | Commands::Ask { .. }
+            | Commands::Sessions
+            | Commands::Ps
+            | Commands::Stats { .. }
             | Commands::List
             | Commands::Doctor
             | Commands::Invite { .. }
@@ -405,6 +458,89 @@ mod tests {
         let revoke_cli = Cli::try_parse_from(["fleet", "revoke", "alice"]).unwrap();
         match revoke_cli.command {
             Commands::Revoke { caller } => assert_eq!(caller, "alice"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let ask_default = Cli::try_parse_from(["fleet", "ask", "check build"]).unwrap();
+        assert!(should_check_update(&ask_default.command));
+        match ask_default.command {
+            Commands::Ask {
+                prompt,
+                file,
+                alias,
+                session,
+                last,
+                task,
+            } => {
+                assert_eq!(prompt, "check build");
+                assert_eq!(file, None);
+                assert_eq!(alias, None);
+                assert_eq!(session, None);
+                assert!(!last);
+                assert_eq!(task, "agy");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let ask_opts = Cli::try_parse_from([
+            "fleet",
+            "ask",
+            "-f",
+            "docs/spec.md",
+            "--as",
+            "feat1",
+            "--session",
+            "sess-123",
+            "--last",
+            "--task",
+            "claude",
+            "implement it",
+        ])
+        .unwrap();
+        match ask_opts.command {
+            Commands::Ask {
+                prompt,
+                file,
+                alias,
+                session,
+                last,
+                task,
+            } => {
+                assert_eq!(prompt, "implement it");
+                assert_eq!(file, Some(PathBuf::from("docs/spec.md")));
+                assert_eq!(alias.as_deref(), Some("feat1"));
+                assert_eq!(session.as_deref(), Some("sess-123"));
+                assert!(last);
+                assert_eq!(task, "claude");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let sessions_cli = Cli::try_parse_from(["fleet", "sessions"]).unwrap();
+        assert!(should_check_update(&sessions_cli.command));
+        assert!(matches!(sessions_cli.command, Commands::Sessions));
+
+        let ps_cli = Cli::try_parse_from(["fleet", "ps"]).unwrap();
+        assert!(should_check_update(&ps_cli.command));
+        assert!(matches!(ps_cli.command, Commands::Ps));
+
+        let stats_default = Cli::try_parse_from(["fleet", "stats"]).unwrap();
+        assert!(should_check_update(&stats_default.command));
+        match stats_default.command {
+            Commands::Stats { since, caller } => {
+                assert_eq!(since, 7);
+                assert_eq!(caller, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let stats_opts =
+            Cli::try_parse_from(["fleet", "stats", "--since", "30", "--caller", "alice"]).unwrap();
+        match stats_opts.command {
+            Commands::Stats { since, caller } => {
+                assert_eq!(since, 30);
+                assert_eq!(caller.as_deref(), Some("alice"));
+            }
             other => panic!("unexpected command: {other:?}"),
         }
     }

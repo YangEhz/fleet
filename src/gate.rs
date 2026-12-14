@@ -1,9 +1,10 @@
-// INPUT: root, caller_flag, args, SSH_ORIGINAL_COMMAND env, stdin (push); fleet/{local.json,tasks.json}, runtime/<jobId>/; crate::{config, runtime, archive, executor, invite}
+// INPUT: root, caller_flag, args, SSH_ORIGINAL_COMMAND env, stdin (push); fleet/{local.json,tasks.json}, runtime/<jobId>/; crate::{config, runtime, archive, executor, invite, monitor}
 // OUTPUT: pub fn run_gate(root: &Path, caller_flag: Option<&str>, args: &[String]) -> i32
 // POS: SSH 强制命令入口与本机调用统一守卫（解析、策略、可见性、audit.log 留痕、子命令分发与严格退出码）
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -27,6 +28,41 @@ const TASKS_UNAVAILABLE: &str = "tasks registry unavailable";
 enum GateFailure {
     Gate(GateError),
     Fault(String),
+}
+
+struct GateRunLockGuard {
+    file: File,
+}
+
+impl GateRunLockGuard {
+    fn acquire(runtime: &Path) -> io::Result<Self> {
+        fs::create_dir_all(runtime)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(runtime.join(".gate-run.lock"))?;
+        let fd = file.as_raw_fd();
+        loop {
+            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for GateRunLockGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
 }
 
 fn now_iso() -> String {
@@ -143,11 +179,12 @@ fn parse_and_authorize(
     root: &Path,
     caller: &str,
     original: &str,
-) -> Result<GateCmd, GateFailure> {
+) -> Result<(GateCmd, Option<GateRunLockGuard>), GateFailure> {
     let mut parsed_cmd: Option<GateCmd> = None;
     let mut audited_err: Option<GateError> = None;
 
-    let res: Result<GateCmd, GateFailure> = (|| {
+    let res: Result<(GateCmd, Option<GateRunLockGuard>), GateFailure> = (|| {
+        let mut run_lock: Option<GateRunLockGuard> = None;
         let cmd = parse_gate_command(original).map_err(GateFailure::Gate)?;
         parsed_cmd = Some(cmd.clone());
 
@@ -174,6 +211,16 @@ fn parse_and_authorize(
                 .get(task)
                 .ok_or_else(|| GateFailure::Gate(GateError::denied(format!("unknown task: {task}"))))?;
             bind_params(task_def, pairs).map_err(GateFailure::Gate)?;
+            run_lock = Some(
+                GateRunLockGuard::acquire(&runtime_dir(root))
+                    .map_err(|e| GateFailure::Fault(format!("cannot acquire run lock: {e}")))?,
+            );
+            crate::monitor::check_caller_quota(root, &local.policy, caller).map_err(|e| {
+                GateFailure::Gate(match e.code {
+                    GateErrorCode::Policy => e,
+                    GateErrorCode::Denied => GateError::policy(e.message),
+                })
+            })?;
         }
 
         if let Some(job_id) = cmd.job_id() {
@@ -189,7 +236,7 @@ fn parse_and_authorize(
                 .map_err(GateFailure::Gate)?;
         }
 
-        Ok(cmd)
+        Ok((cmd, run_lock))
     })();
 
     if let Err(ref failure) = res {
@@ -240,6 +287,7 @@ fn exec_run(
     original: &str,
     cmd: &GateCmd,
     exe_override: Option<&Path>,
+    run_lock: Option<GateRunLockGuard>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
@@ -280,7 +328,11 @@ fn exec_run(
 
     if let Err(e) = write_json_atomic(
         &job_dir.join("job.json"),
-        &json!({ "jobId": job_id, "caller": caller }),
+        &json!({
+            "jobId": job_id,
+            "caller": caller,
+            "startedAt": now_iso(),
+        }),
     ) {
         let _ = fs::remove_dir_all(&job_dir);
         let _ = writeln!(stderr, "gate: error: cannot write job.json: {e}");
@@ -351,6 +403,8 @@ fn exec_run(
         return 4;
     }
 
+    drop(run_lock);
+
     if caller != "local" {
         crate::invite::send_macos_notification("Fleet", &format!("{caller} 启动了任务 {task}"));
     }
@@ -393,8 +447,8 @@ fn run_gate_io(
         return 2;
     }
 
-    let cmd = match parse_and_authorize(root, &caller, &original) {
-        Ok(c) => c,
+    let (cmd, run_lock) = match parse_and_authorize(root, &caller, &original) {
+        Ok(res) => res,
         Err(GateFailure::Gate(err)) => {
             let _ = writeln!(stderr, "gate: {err}");
             return exit_code_for_gate_error(&err);
@@ -406,7 +460,16 @@ fn run_gate_io(
     };
 
     if matches!(cmd, GateCmd::Run { .. }) {
-        return exec_run(root, &caller, &original, &cmd, exe_override, stdout, stderr);
+        return exec_run(
+            root,
+            &caller,
+            &original,
+            &cmd,
+            exe_override,
+            run_lock,
+            stdout,
+            stderr,
+        );
     }
 
     if let Err(e) = write_audit_entry(root, &caller, Some(&cmd), "allow", None, Some(&original)) {
@@ -887,5 +950,53 @@ mod tests {
         assert_eq!(val["enabled"], false);
         assert_eq!(val["facts"]["xcode"], "16.1");
         assert!(val["tasks"].as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn remote_run_rejected_when_daily_max_jobs_reached_and_audited() {
+        let local = json!({
+            "name": "h1",
+            "policy": {
+                "enabled": true,
+                "classes": ["test"],
+                "callers": {
+                    "alice": { "tasks": ["t-test"], "dailyMaxJobs": 1 }
+                }
+            }
+        });
+        let tmp = make_root(local, Some(base_tasks()));
+
+        let now = now_iso();
+        let done_dir = runtime_dir(tmp.path()).join("j-done");
+        fs::create_dir_all(&done_dir).unwrap();
+        write_json_atomic(
+            &done_dir.join("job.json"),
+            &json!({ "jobId": "j-done", "caller": "alice", "startedAt": now }),
+        )
+        .unwrap();
+        write_json_atomic(
+            &done_dir.join("result.json"),
+            &json!({
+                "jobId": "j-done",
+                "caller": "alice",
+                "exitCode": 0,
+                "startedAt": now,
+                "endedAt": now
+            }),
+        )
+        .unwrap();
+
+        let res = call_gate(tmp.path(), Some("alice"), &[], Some("run j-next t-test"), b"", None);
+        assert_eq!(res.code, 3, "stderr={}", res.stderr);
+        assert!(res.stderr.contains("daily job limit"), "stderr={}", res.stderr);
+        assert!(!runtime_dir(tmp.path()).join("j-next").exists());
+
+        let audits = read_audit(tmp.path());
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0]["decision"], "deny");
+        assert!(audits[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("daily job limit"));
     }
 }

@@ -65,9 +65,40 @@ fleet authorize <caller> <pubkey>
 - `policy.enabled`：`false` 时拒绝除 `probe` 外的所有远程命令
 - `policy.classes`：开放的任务类（`prepare` / `test` / `build` / `ui` / `caller-code`）
 - `policy.maxConcurrent`：最大并发任务槽位（1–16，默认 1）
-- `policy.callers`：可选，按调用方限制允许执行的任务，例如 `{ "alice": { "tasks": ["midscene-ios"] } }`
+- `policy.callers`：可选，按调用方限制允许执行的任务与个人配额，可选按人限额字段包括 `maxConcurrent`（个人最大并发槽位）、`dailyMaxJobs`（每日最大任务数）、`dailyMaxMinutes`（每日最大执行分钟数）
 - `ios` / `android` / `iosDevice` / `androidDevice`：本机专属模拟器或真机信息
 - `pathPrepend`：补足非交互 SSH 强制命令下的 `PATH`
+
+`local.json` 按人限额示例：
+
+```json
+{
+  "name": "mac2",
+  "policy": {
+    "enabled": true,
+    "classes": ["prepare", "test", "build", "ui", "caller-code"],
+    "maxConcurrent": 2,
+    "callers": {
+      "alice": {
+        "tasks": ["prepare-ios", "midscene-ios", "agy"],
+        "maxConcurrent": 1,
+        "dailyMaxJobs": 20,
+        "dailyMaxMinutes": 120
+      }
+    }
+  }
+}
+```
+
+---
+
+## 槽位 vs 会话 vs 设备锁
+
+理解下面三个概念，可以放心地多开对话而不必担心白占宿主机资源：
+
+- **槽位（Slot）**：宿主机同一时刻允许并发执行的任务进程数（全局由 `policy.maxConcurrent` 控制，个人可由 `callers.<name>.maxConcurrent` 进一步限制）。任务开始执行时占用 1 个槽位，任务结束**立即释放**。
+- **会话（Session）**：同事本地保存的 Agent 对话 ID（通过 `fleet ask --as <别名>` / `--session <id>` / `--last` 管理）。你可以开任意多个命名会话来跟进不同需求或模块；对话停着等待你下一句提问期间**不占用任何宿主机槽位**。
+- **设备锁（Device Lock）**：模拟器或真机（`ios` / `android` / `iosDevice` / `androidDevice`）的独占锁。同一台设备同一时刻只跑 1 个需要该设备的任务（支持 `alsoLock` 联动锁定）。
 
 ---
 
@@ -76,6 +107,10 @@ fleet authorize <caller> <pubkey>
 | 子命令 | 用法 | 说明 |
 | --- | --- | --- |
 | `run` | `fleet run <task> [k=v ...]` | 按 `hosts.json` 顺序选机并派发命名任务，取回 `runtime/<jobId>/` |
+| `ask` | `fleet ask [-f <文件>] [--as <别名>] [--session <id>] [--last] [--task <任务>] "<问题>"` | 向远端 Agent 提问或带细则文档执行任务，并在本地记录对话会话 |
+| `sessions` | `fleet sessions` | 列出本地保存的 Agent 命名会话与历史会话 ID |
+| `ps` | `fleet ps` | 查看宿主机当前运行中的任务、槽位与设备锁占用情况 |
+| `stats` | `fleet stats [--since <天>] [--caller <名>]` | 统计最近任务数与耗时（默认 `--since 7`，可按 `--caller` 过滤） |
 | `ack` | `fleet ack <jobId> <id>` | 确认执行端发起的人工步骤（`humanStep`） |
 | `list` | `fleet list` | 列出 `hosts.json` 中的候选机器 |
 | `probe` | `fleet probe` | 输出本机状态、负载、已登记任务与装机记录 JSON |
@@ -89,6 +124,23 @@ fleet authorize <caller> <pubkey>
 | `gate` | `fleet gate [--caller <name>]` | SSH 强制命令服务端入口（校验语法、策略、留痕并调度） |
 | `execute` | `fleet execute ...` | 执行端入口（槽位、设备锁、设备准备与任务执行） |
 | `cancel` | `fleet cancel <jobId>` | 取消指定运行中的任务 |
+| `update` | `fleet update [--check]` | 检查或自动升级 `fleet` 到最新 GitHub Release |
+
+### `fleet ask` 常用示例
+
+```bash
+# 带一份需求细则文档发起新对话，并命名为 login
+fleet ask -f docs/login-spec.md --as login "按细则排查登录超时"
+
+# 继续刚才那轮对话（按 --as 别名或 --last 续接）
+fleet ask --as login "把重试次数改成 3 次"
+fleet ask --last "再跑一遍单测确认"
+
+# 查看本地保存的所有会话与远端运行/统计状态
+fleet sessions
+fleet ps
+fleet stats --since 7 --caller alice
+```
 
 ### 常用环境变量（`fleet run`）
 

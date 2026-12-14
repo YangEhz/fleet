@@ -25,6 +25,12 @@ fleet callers
 fleet revoke <caller>
 ```
 
+## 槽位 vs 会话 vs 设备锁
+
+- **槽位（Slot）**：宿主机同一时刻允许并发执行的任务进程数（`policy.maxConcurrent` 或按人 `callers.<name>.maxConcurrent`），任务结束立即释放。
+- **会话（Session）**：同事本地保存的 Agent 对话 ID；可开任意多个命名会话（`fleet ask --as <别名>`），停着不占槽位。
+- **设备锁（Device Lock）**：模拟器 / 真机的独占锁，同一设备同一时刻只跑 1 个任务。
+
 ## 怎么用
 
 先确认环境就绪：
@@ -32,6 +38,8 @@ fleet revoke <caller>
 ```bash
 fleet doctor
 ```
+
+### 1. 派发命名任务（编译 / 装机 / 验收）
 
 按以下顺序派发命名任务（任务名与参数由接活方 `tasks.json` 登记）：
 
@@ -50,6 +58,19 @@ fleet doctor
    ```
 
 常用选机环境变量：`FLEET_HOSTS=<h1,h2>` 限定候选，`FLEET_HOST=<host>` 强制指定，`FLEET_MAX_LOAD=<正数|4x>` 放宽负载上限，`MIDSCENE_NO_OPEN=1` 禁止自动打开报告。
+
+### 2. 远端 Agent 对话与状态 / 配额查看
+
+```bash
+fleet ask -f spec.md --as feat1 "按细则实现"   # 带细则文档并命名会话（默认 task=agy）
+fleet ask --as feat1 "继续补单测"              # 按别名续接（也可用 --session <id> 或 --last）
+fleet sessions                                 # 查看本地命名会话列表
+fleet ps                                       # 查看宿主机运行中任务与槽位/设备锁
+fleet stats --since 7 --caller alice           # 统计近 7 天任务次数与耗时
+fleet update --check                           # 检查（或去掉 --check 升级）fleet 版本
+```
+
+宿主机可在 `local.json` 的 `policy.callers.<name>` 下配置按人限额：`maxConcurrent`、`dailyMaxJobs`、`dailyMaxMinutes`；超额会被 gate 以退出码 `3`（`policy`）拒绝。
 
 ## 怎么读结果
 

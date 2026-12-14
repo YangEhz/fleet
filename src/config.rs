@@ -172,6 +172,12 @@ pub fn parse_hosts(json_str: &str) -> Result<Vec<HostEntry>, String> {
 pub struct CallerPolicy {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tasks: Vec<String>,
+    #[serde(default, rename = "maxConcurrent")]
+    pub max_concurrent: Option<usize>,
+    #[serde(default, rename = "dailyMaxJobs")]
+    pub daily_max_jobs: Option<usize>,
+    #[serde(default, rename = "dailyMaxMinutes")]
+    pub daily_max_minutes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1425,7 +1431,13 @@ mod tests {
                 "maxConcurrent": 4,
                 "callers": {
                     "alice": { "tasks": ["flutter-test"] },
-                    "bob": {}
+                    "bob": {},
+                    "carol": {
+                        "tasks": ["flutter-test"],
+                        "maxConcurrent": 2,
+                        "dailyMaxJobs": 15,
+                        "dailyMaxMinutes": 90
+                    }
                 }
             },
             "facts": { "xcode": "16.1", "flutter": "3.24" },
@@ -1442,7 +1454,13 @@ mod tests {
         assert_eq!(cfg.policy.max_concurrent, Some(4));
         let callers = cfg.policy.callers.as_ref().unwrap();
         assert_eq!(callers["alice"].tasks, vec!["flutter-test"]);
+        assert_eq!(callers["alice"].max_concurrent, None);
+        assert_eq!(callers["alice"].daily_max_jobs, None);
+        assert_eq!(callers["alice"].daily_max_minutes, None);
         assert!(callers["bob"].tasks.is_empty());
+        assert_eq!(callers["carol"].max_concurrent, Some(2));
+        assert_eq!(callers["carol"].daily_max_jobs, Some(15));
+        assert_eq!(callers["carol"].daily_max_minutes, Some(90));
         assert_eq!(cfg.ios.as_ref().unwrap().wda_port, Some(8100));
         assert_eq!(cfg.ios.as_ref().unwrap().shutdown_after, Some(false));
         assert_eq!(cfg.android.as_ref().unwrap().serial, "emulator-5554");
@@ -1650,7 +1668,7 @@ mod tests {
 
         policy.classes = vec!["test".into()];
         let mut callers = BTreeMap::new();
-        callers.insert("alice".into(), CallerPolicy { tasks: vec!["other".into()] });
+        callers.insert("alice".into(), CallerPolicy { tasks: vec!["other".into()], ..Default::default() });
         policy.callers = Some(callers);
         assert_eq!(task_allowed(&policy, ft, "flutter-test", "alice"), Err("caller-not-authorized"));
         assert_eq!(task_allowed(&policy, ft, "flutter-test", "bob"), Err("caller-not-authorized"));
@@ -1757,7 +1775,7 @@ mod tests {
         let reg = sample_tasks();
         let mut policy = base_policy();
         let mut callers = BTreeMap::new();
-        callers.insert("alice".into(), CallerPolicy { tasks: vec!["flutter-test".into()] });
+        callers.insert("alice".into(), CallerPolicy { tasks: vec!["flutter-test".into()], ..Default::default() });
         policy.callers = Some(callers);
 
         // Unlisted remote caller rejected even for probe
