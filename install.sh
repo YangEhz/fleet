@@ -91,6 +91,15 @@ chmod 755 "${INSTALL_DIR}/fleet"
 
 echo "Installed fleet to ${INSTALL_DIR}/fleet"
 
+if [ -f "${TMP_DIR}/SKILL.md" ] && [ -d "${HOME}/.claude" ]; then
+  SKILL_DIR="${FLEET_SKILL_DIR:-${HOME}/.claude/skills/fleet}"
+  if [ ! -L "$SKILL_DIR" ] && [ ! -e "${SKILL_DIR}/SKILL.md" ]; then
+    mkdir -p "$SKILL_DIR"
+    cp "${TMP_DIR}/SKILL.md" "${SKILL_DIR}/SKILL.md"
+    echo "Installed Agent skill to ${SKILL_DIR}/SKILL.md"
+  fi
+fi
+
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*)
     ;;
