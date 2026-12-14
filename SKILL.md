@@ -13,6 +13,18 @@ description: 需要在另一台机器上编译装机或跑 Midscene 验收（iOS
 - 本机资源紧张或用户点名「二号机资源」「fleet」「跨机验收」。
 - 只在本机独立跑验收时不用本 skill。可用机器以当前工作区 `hosts.json` 为准，先用 `fleet list` 或 `fleet doctor` 确认。
 
+## 新同事接入（2 步）
+
+1. **宿主机**：`fleet invite alice`（默认开放全部已启用任务；可选 `--tasks <t1,t2>` 精细限权）
+2. **同事机**：复制粘贴 `fleet join http://<ip>:<port>/join/<token>`（自动配密钥、SSH、`hosts.json` 并验通，宿主机弹 macOS 通知）
+
+查看已授权调用方或撤销权限：
+
+```bash
+fleet callers
+fleet revoke <caller>
+```
+
 ## 怎么用
 
 先确认环境就绪：

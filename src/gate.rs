@@ -1,4 +1,4 @@
-// INPUT: root, caller_flag, args, SSH_ORIGINAL_COMMAND env, stdin (push); fleet/{local.json,tasks.json}, runtime/<jobId>/; crate::{config, runtime, archive, executor}
+// INPUT: root, caller_flag, args, SSH_ORIGINAL_COMMAND env, stdin (push); fleet/{local.json,tasks.json}, runtime/<jobId>/; crate::{config, runtime, archive, executor, invite}
 // OUTPUT: pub fn run_gate(root: &Path, caller_flag: Option<&str>, args: &[String]) -> i32
 // POS: SSH 强制命令入口与本机调用统一守卫（解析、策略、可见性、audit.log 留痕、子命令分发与严格退出码）
 
@@ -349,6 +349,10 @@ fn exec_run(
     if let Err(e) = fs::write(job_dir.join("executor.pid"), format!("{}\n", child.id())) {
         let _ = writeln!(stderr, "gate: error: cannot write executor.pid: {e}");
         return 4;
+    }
+
+    if caller != "local" {
+        crate::invite::send_macos_notification("Fleet", &format!("{caller} 启动了任务 {task}"));
     }
 
     let _ = writeln!(stdout, "started {job_id}");

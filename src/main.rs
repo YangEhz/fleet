@@ -1,4 +1,4 @@
-// INPUT: clap CLI 参数（--root 与子命令 run / ack / list / probe / gate / execute / cancel / authorize / doctor / init）
+// INPUT: clap CLI 参数（--root 与子命令 run / ack / list / probe / gate / execute / cancel / authorize / doctor / init / invite / join / callers / revoke / update）
 // OUTPUT: 二进制入口 main，将各子命令路由到对应模块并以协议退出码（0/1/2/3/4）退出
 // POS: fleet 统一 CLI 二进制入口
 
@@ -10,7 +10,9 @@ use fleet::archive::{run_doctor, run_init};
 use fleet::dispatch::{run_ack, run_dispatch, run_list};
 use fleet::executor::{run_cancel, run_execute};
 use fleet::gate::run_gate;
+use fleet::invite::{run_callers, run_invite, run_join, run_revoke};
 use fleet::runtime::{build_probe_json, format_authorized_key_line, resolve_root};
+use fleet::update::{maybe_print_update_notice, run_update};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -79,6 +81,27 @@ enum Commands {
         peer_name: Option<String>,
         #[arg(long, value_name = "ALIAS")]
         peer_ssh: Option<String>,
+    },
+    /// Serve a one-time invite URL for a new caller
+    Invite {
+        caller: String,
+        #[arg(long)]
+        tasks: Option<String>,
+        #[arg(long, default_value_t = 600)]
+        ttl: u64,
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+    },
+    /// Join a fleet host using an invite URL
+    Join { url: String },
+    /// List authorized callers
+    Callers,
+    /// Revoke an authorized caller
+    Revoke { caller: String },
+    /// Check and self-update fleet to the latest GitHub Release
+    Update {
+        #[arg(long)]
+        check: bool,
     },
 }
 
@@ -162,13 +185,40 @@ fn dispatch_cli(root: &Path, command: Commands) -> i32 {
                 4
             }
         },
+        Commands::Invite {
+            caller,
+            tasks,
+            ttl,
+            port,
+        } => run_invite(root, &caller, tasks.as_deref(), ttl, port),
+        Commands::Join { url } => run_join(root, &url),
+        Commands::Callers => run_callers(root),
+        Commands::Revoke { caller } => run_revoke(root, &caller),
+        Commands::Update { check } => run_update(check),
     }
+}
+
+fn should_check_update(cmd: &Commands) -> bool {
+    matches!(
+        cmd,
+        Commands::Run { .. }
+            | Commands::List
+            | Commands::Doctor
+            | Commands::Invite { .. }
+            | Commands::Join { .. }
+            | Commands::Callers
+            | Commands::Revoke { .. }
+    )
 }
 
 fn main() {
     let cli = Cli::parse();
     let root = resolve_root(cli.root.as_deref());
+    let notify_update = should_check_update(&cli.command);
     let code = dispatch_cli(&root, cli.command);
+    if notify_update {
+        maybe_print_update_notice(&root);
+    }
     std::process::exit(code);
 }
 
@@ -296,6 +346,67 @@ mod tests {
         assert!(Cli::try_parse_from(["fleet", "probe", "--caller", "alice"]).is_ok());
         assert!(Cli::try_parse_from(["fleet", "cancel", "j1"]).is_ok());
         assert!(Cli::try_parse_from(["fleet", "doctor"]).is_ok());
+
+        let invite_default = Cli::try_parse_from(["fleet", "invite", "alice"]).unwrap();
+        match invite_default.command {
+            Commands::Invite {
+                caller,
+                tasks,
+                ttl,
+                port,
+            } => {
+                assert_eq!(caller, "alice");
+                assert_eq!(tasks, None);
+                assert_eq!(ttl, 600);
+                assert_eq!(port, 0);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let invite_opts = Cli::try_parse_from([
+            "fleet",
+            "invite",
+            "bob",
+            "--tasks",
+            "prepare-ios,midscene-ios",
+            "--ttl",
+            "300",
+            "--port",
+            "8080",
+        ])
+        .unwrap();
+        match invite_opts.command {
+            Commands::Invite {
+                caller,
+                tasks,
+                ttl,
+                port,
+            } => {
+                assert_eq!(caller, "bob");
+                assert_eq!(tasks.as_deref(), Some("prepare-ios,midscene-ios"));
+                assert_eq!(ttl, 300);
+                assert_eq!(port, 8080);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let join_cli =
+            Cli::try_parse_from(["fleet", "join", "http://192.168.1.10:8080/join/tok1"]).unwrap();
+        match join_cli.command {
+            Commands::Join { url } => assert_eq!(url, "http://192.168.1.10:8080/join/tok1"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(matches!(
+            Cli::try_parse_from(["fleet", "callers"]).unwrap().command,
+            Commands::Callers
+        ));
+
+        let revoke_cli = Cli::try_parse_from(["fleet", "revoke", "alice"]).unwrap();
+        match revoke_cli.command {
+            Commands::Revoke { caller } => assert_eq!(caller, "alice"),
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]

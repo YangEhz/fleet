@@ -19,36 +19,38 @@ curl -fsSL https://raw.githubusercontent.com/YangEhz/fleet/main/install.sh | bas
 
 ---
 
-## 新同事 3 步快速接入
+## 新同事 2 步快速接入
 
-1. **初始化本机工作区与密钥**
-
-   ```bash
-   fleet init
-   ```
-
-   在当前工作区生成 `hosts.json`、`local.json`、`tasks.json` 模板并准备专用 SSH 密钥。
-
-2. **把公钥交给宿主机管理员授权**
-
-   将生成的 SSH 公钥发送给宿主机管理员（由管理员在宿主机授权），并在本机 `~/.ssh/config` 与 `hosts.json` 中配置好目标宿主机别名。
-
-3. **自检并派发任务**
+1. **宿主机发起邀请**
 
    ```bash
-   fleet doctor
-   fleet run <task> [name=value ...]
+   fleet invite alice
    ```
 
-   `fleet doctor` 检查本机配置与远端连通性；通过后即可直接用 `fleet run` 派发任务。
+   默认开放全部已启用任务；如需精细限权，可加 `--tasks <t1,t2>`（还支持 `--ttl <秒>` 默认 `600`、`--port <端口>`）。命令会打印一条带一次性 token 的 `fleet join ...` 指令。
+
+2. **同事机复制粘贴接入**
+
+   ```bash
+   fleet join http://<ip>:<port>/join/<token>
+   ```
+
+   自动配好专用 SSH 密钥、`~/.ssh/config` 与 `hosts.json` 并完成连通性验通，同时宿主机弹出 macOS 通知提醒。接入完成后即可直接用 `fleet run <task> [name=value ...]` 派发任务。
 
 ---
 
 ## 宿主机授权
 
-### 1. 生成 `authorized_keys` 强制命令条目
+### 1. 邀请与管理调用方
 
-宿主机管理员在接活机器上执行：
+日常接入推荐直接使用 `fleet invite <caller>`（自动写入 `authorized_keys` 与策略）；查看或撤销已授权调用方使用：
+
+```bash
+fleet callers
+fleet revoke <caller>
+```
+
+如需手动生成 `authorized_keys` 强制命令条目，宿主机管理员可在接活机器上执行：
 
 ```bash
 fleet authorize <caller> <pubkey>
@@ -79,7 +81,11 @@ fleet authorize <caller> <pubkey>
 | `probe` | `fleet probe` | 输出本机状态、负载、已登记任务与装机记录 JSON |
 | `doctor` | `fleet doctor` | 校验本机配置、权限、工具链与远端 SSH 连通性 |
 | `init` | `fleet init` | 初始化工作区配置模板与调用方接入指引 |
-| `authorize` | `fleet authorize <caller> <pubkey>` | 生成受限的 `authorized_keys` 强制命令条目 |
+| `invite` | `fleet invite <caller> [--tasks <t1,t2>] [--ttl 600] [--port 0]` | 启动一次性邀请服务并生成 `fleet join` 命令（默认开放全部已启用任务） |
+| `join` | `fleet join <url>` | 按邀请链接自动配密钥、SSH、`hosts.json` 并验通 |
+| `callers` | `fleet callers` | 列出已授权的调用方及其权限 |
+| `revoke` | `fleet revoke <caller>` | 撤销指定调用方的授权与权限 |
+| `authorize` | `fleet authorize <caller> <pubkey>` | 手动生成受限的 `authorized_keys` 强制命令条目 |
 | `gate` | `fleet gate [--caller <name>]` | SSH 强制命令服务端入口（校验语法、策略、留痕并调度） |
 | `execute` | `fleet execute ...` | 执行端入口（槽位、设备锁、设备准备与任务执行） |
 | `cancel` | `fleet cancel <jobId>` | 取消指定运行中的任务 |
