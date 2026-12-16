@@ -66,7 +66,7 @@ fleet authorize <caller> <pubkey>
 - `policy.classes`：开放的任务类（`prepare` / `test` / `build` / `ui` / `caller-code`）
 - `policy.maxConcurrent`：最大并发任务槽位（1–16，默认 1）
 - `policy.callers`：可选，按调用方限制允许执行的任务与个人配额，可选按人限额字段包括 `maxConcurrent`（个人最大并发槽位）、`dailyMaxJobs`（每日最大任务数）、`dailyMaxMinutes`（每日最大执行分钟数）
-- `ios` / `android` / `iosDevice` / `androidDevice`：本机专属模拟器或真机信息
+- `ios` / `android` / `iosDevice` / `androidDevice`：本机专属模拟器或真机信息；`local.json` 中配置 `android.avd` 后，执行 `device: "boot"` 任务时若离线会自动拉起对应 AVD（可选 `android.shutdownAfter: true` 在任务结束后关闭）
 - `pathPrepend`：补足非交互 SSH 强制命令下的 `PATH`
 
 `local.json` 按人限额示例：

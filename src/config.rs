@@ -204,6 +204,10 @@ pub struct IosConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AndroidConfig {
     pub serial: String,
+    #[serde(default)]
+    pub avd: Option<String>,
+    #[serde(default, rename = "shutdownAfter")]
+    pub shutdown_after: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1442,7 +1446,7 @@ mod tests {
             },
             "facts": { "xcode": "16.1", "flutter": "3.24" },
             "ios": { "udid": "SIM-1", "wdaPort": 8100, "shutdownAfter": false },
-            "android": { "serial": "emulator-5554" },
+            "android": { "serial": "emulator-5554", "avd": "Pixel_7", "shutdownAfter": true },
             "androidDevice": { "serial": "R58M123" },
             "iosDevice": { "udid": "REAL-1", "wdaPort": 8101 },
             "pathPrepend": ["/opt/homebrew/bin"]
@@ -1464,6 +1468,8 @@ mod tests {
         assert_eq!(cfg.ios.as_ref().unwrap().wda_port, Some(8100));
         assert_eq!(cfg.ios.as_ref().unwrap().shutdown_after, Some(false));
         assert_eq!(cfg.android.as_ref().unwrap().serial, "emulator-5554");
+        assert_eq!(cfg.android.as_ref().unwrap().avd.as_deref(), Some("Pixel_7"));
+        assert_eq!(cfg.android.as_ref().unwrap().shutdown_after, Some(true));
         assert_eq!(cfg.ios_device.as_ref().unwrap().udid, "REAL-1");
         assert_eq!(cfg.android_device.as_ref().unwrap().serial, "R58M123");
         assert_eq!(cfg.path_prepend, vec!["/opt/homebrew/bin"]);

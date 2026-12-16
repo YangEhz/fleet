@@ -1,4 +1,4 @@
-// INPUT: root, caller, job_id, task_name, pairs; fleet/{local.json,tasks.json}, env.sh, scripts/, WDA-DD/Build/Products/*.xctestrun, xcrun/xcodebuild/adb, crate::{config, runtime}
+// INPUT: root, caller, job_id, task_name, pairs; fleet/{local.json,tasks.json}, env.sh, scripts/, WDA-DD/Build/Products/*.xctestrun, xcrun/xcodebuild/adb/emulator, crate::{config, runtime}
 // OUTPUT: pub fn run_execute(root: &Path, caller: &str, job_id: &str, task_name: &str, pairs: &[String]) -> i32; pub fn run_cancel(root: &Path, job_id: &str) -> i32
 // POS: fleet 执行端与取消逻辑（完整生命周期、设备准备、recordCap 看门狗、装机记录与进程组强杀收尾）
 
@@ -30,6 +30,7 @@ use crate::runtime::{
 };
 
 const WDA_WAIT_SECS: u64 = 120;
+const ANDROID_BOOT_WAIT_SECS: u64 = 180;
 const DEVICE_CMD_TIMEOUT_SECS: u64 = 300;
 const RECORD_CAP_STOP_TIMEOUT_SECS: u64 = 10;
 const CANCEL_WAIT_SECS: u64 = 15;
@@ -593,6 +594,173 @@ fn ensure_wda(
     ))
 }
 
+fn parse_emulator_port(serial: &str) -> Option<u16> {
+    let port_str = serial.strip_prefix("emulator-")?;
+    if port_str.len() != 4 || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    if (5554..=5680).contains(&port) && port % 2 == 0 {
+        Some(port)
+    } else {
+        None
+    }
+}
+
+fn find_android_emulator_bin(path_env: &str) -> Option<PathBuf> {
+    for dir in path_env.split(':') {
+        if dir.is_empty() {
+            continue;
+        }
+        let cand = Path::new(dir).join("emulator");
+        if is_executable_file(&cand) {
+            return Some(cand);
+        }
+    }
+    for var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Some(sdk_dir) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            let cand = PathBuf::from(sdk_dir).join("emulator").join("emulator");
+            if is_executable_file(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let cand = PathBuf::from(home)
+            .join("Library")
+            .join("Android")
+            .join("sdk")
+            .join("emulator")
+            .join("emulator");
+        if is_executable_file(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn is_android_booted(serial: &str, root: &Path, path_env: &str) -> Result<bool, String> {
+    if is_cancelled() {
+        return Err("cancelled during device preparation".to_string());
+    }
+    let Ok(state_out) = run_device_cmd("adb", &["-s", serial, "get-state"], root, path_env) else {
+        if is_cancelled() {
+            return Err("cancelled during device preparation".to_string());
+        }
+        return Ok(false);
+    };
+    if state_out.trim() != "device" {
+        return Ok(false);
+    }
+    let Ok(prop_out) = run_device_cmd(
+        "adb",
+        &["-s", serial, "shell", "getprop", "sys.boot_completed"],
+        root,
+        path_env,
+    ) else {
+        if is_cancelled() {
+            return Err("cancelled during device preparation".to_string());
+        }
+        return Ok(false);
+    };
+    Ok(prop_out.trim() == "1")
+}
+
+fn boot_android_emulator(
+    state: &ExecState,
+    serial: &str,
+    avd: &str,
+    port: u16,
+    env: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    if avd.starts_with('-') || avd.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("invalid android.avd: {avd}"));
+    }
+    let path_env = env.get("PATH").map(String::as_str).unwrap_or("");
+    let emulator_bin = find_android_emulator_bin(path_env).ok_or_else(|| {
+        format!("android emulator binary not found in PATH or Android SDK for {serial} (avd: {avd})")
+    })?;
+
+    let log_out = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(state.job_dir.join("android-emulator.log"))
+        .map_err(|e| format!("cannot open android-emulator.log: {e}"))?;
+    let log_err = log_out
+        .try_clone()
+        .map_err(|e| format!("cannot clone android-emulator.log fd: {e}"))?;
+
+    let port_str = port.to_string();
+    let mut cmd = Command::new(&emulator_bin);
+    cmd.args([
+        "-avd",
+        avd,
+        "-port",
+        &port_str,
+        "-no-window",
+        "-no-audio",
+        "-no-boot-anim",
+        "-gpu",
+        "swiftshader_indirect",
+    ])
+    .env_clear()
+    .envs(env)
+    .stdin(Stdio::null())
+    .stdout(Stdio::from(log_out))
+    .stderr(Stdio::from(log_err));
+
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut emulator_child = Some(
+        cmd.spawn()
+            .map_err(|e| format!("failed to spawn android emulator: {e}"))?,
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(ANDROID_BOOT_WAIT_SECS);
+    while Instant::now() < deadline {
+        if is_cancelled() {
+            return Err("cancelled during device preparation".to_string());
+        }
+        if is_android_booted(serial, &state.root, path_env)? {
+            return Ok(());
+        }
+        if let Some(ref mut child) = emulator_child {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    emulator_child = None;
+                    if !status.success() {
+                        return Err(format!(
+                            "android emulator exited with {} before booting (see android-emulator.log)",
+                            status.code().unwrap_or(-1)
+                        ));
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    emulator_child = None;
+                }
+            }
+        }
+        for _ in 0..10 {
+            if is_cancelled() {
+                return Err("cancelled during device preparation".to_string());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    Err(format!(
+        "android emulator {serial} (avd: {avd}) did not finish booting within {ANDROID_BOOT_WAIT_SECS}s"
+    ))
+}
+
 fn prepare_device(
     state: &mut ExecState,
     task: &TaskDef,
@@ -618,16 +786,30 @@ fn prepare_device(
         }
         return Ok(());
     }
-    let serial = local
+    let android = local
         .android
         .as_ref()
-        .map(|a| a.serial.as_str())
         .ok_or_else(|| "local.json lacks android.serial".to_string())?;
-    let out = run_device_cmd("adb", &["-s", serial, "get-state"], &state.root, path_env)?;
-    if out.trim() != "device" {
-        return Err(format!("adb device {serial} is not online"));
+    let serial = android.serial.as_str();
+    let state_res = run_device_cmd("adb", &["-s", serial, "get-state"], &state.root, path_env);
+    if let Ok(ref out) = state_res {
+        if out.trim() == "device" {
+            return Ok(());
+        }
     }
-    Ok(())
+    if is_cancelled() {
+        return Err("cancelled during device preparation".to_string());
+    }
+    if let (Some(avd), Some(port)) = (
+        android.avd.as_deref().filter(|s| !s.is_empty()),
+        parse_emulator_port(serial),
+    ) {
+        return boot_android_emulator(state, serial, avd, port, env);
+    }
+    match state_res {
+        Ok(_) => Err(format!("adb device {serial} is not online")),
+        Err(e) => Err(e),
+    }
 }
 
 // ---------- recordCap 看门狗与强杀恢复 ----------
@@ -1061,6 +1243,19 @@ impl ExecState {
                     let _ = run_device_cmd(
                         "xcrun",
                         &["simctl", "shutdown", &ios.udid],
+                        &self.root,
+                        path_env,
+                    );
+                }
+            }
+            if t.capability.as_deref() == Some("android")
+                && t.device != "none"
+                && l.android.as_ref().and_then(|a| a.shutdown_after) == Some(true)
+            {
+                if let Some(ref android) = l.android {
+                    let _ = run_device_cmd(
+                        "adb",
+                        &["-s", &android.serial, "emu", "kill"],
                         &self.root,
                         path_env,
                     );
@@ -2167,5 +2362,90 @@ mod tests {
         assert!(list_busy_capabilities(&rt).is_empty());
         assert!(!rt.join(".slot-1").exists());
         assert!(!rt.join(".slot-2").exists());
+    }
+
+    #[test]
+    fn parse_emulator_port_valid_and_invalid() {
+        assert_eq!(parse_emulator_port("emulator-5554"), Some(5554));
+        assert_eq!(parse_emulator_port("emulator-5562"), Some(5562));
+        assert_eq!(parse_emulator_port("emulator-5680"), Some(5680));
+
+        assert_eq!(parse_emulator_port("emulator-5555"), None);
+        assert_eq!(parse_emulator_port("emulator-5552"), None);
+        assert_eq!(parse_emulator_port("emulator-5682"), None);
+        assert_eq!(parse_emulator_port("emulator-05554"), None);
+        assert_eq!(parse_emulator_port("emulator-+5554"), None);
+        assert_eq!(parse_emulator_port("emulator-"), None);
+        assert_eq!(parse_emulator_port("R58M123"), None);
+        assert_eq!(parse_emulator_port("192.168.1.10:5555"), None);
+    }
+
+    #[test]
+    fn android_boot_auto_starts_avd_when_offline() {
+        let tmp = setup_workspace(
+            json!({
+                "tasks": {
+                    "boot-test": {
+                        "class": "test",
+                        "capability": "android",
+                        "device": "boot",
+                        "cmd": ["/bin/sh", "-c", "echo \"$FLEET_ANDROID_SERIAL\" > \"$FLEET_ARTIFACTS_DIR/serial.txt\""]
+                    }
+                }
+            }),
+            json!({}),
+        );
+        let bin_dir = tmp.path().join("fake-bin");
+        let marker = tmp.path().join("emulator-started.marker");
+
+        write_json_atomic(
+            &fleet_dir(tmp.path()).join("local.json"),
+            &json!({
+                "name": "test-host",
+                "policy": {
+                    "enabled": true,
+                    "classes": ["test"],
+                    "maxConcurrent": 1
+                },
+                "android": {
+                    "serial": "emulator-5562",
+                    "avd": "test_avd"
+                },
+                "pathPrepend": [bin_dir]
+            }),
+        )
+        .unwrap();
+
+        write_script(
+            &bin_dir.join("emulator"),
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"-avd\" ] && [ \"$2\" = \"test_avd\" ] && [ \"$3\" = \"-port\" ] && [ \"$4\" = \"5562\" ]; then\n  touch \"{}\"\nfi\n",
+                marker.display()
+            ),
+        );
+
+        write_script(
+            &bin_dir.join("adb"),
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"-s\" ] && [ \"$2\" = \"emulator-5562\" ] && [ \"$3\" = \"get-state\" ]; then\n  if [ -f \"{}\" ]; then\n    echo \"device\"\n    exit 0\n  fi\n  echo \"adb: device 'emulator-5562' not found\" >&2\n  exit 1\nfi\nif [ \"$1\" = \"-s\" ] && [ \"$2\" = \"emulator-5562\" ] && [ \"$3\" = \"shell\" ] && [ \"$4\" = \"getprop\" ] && [ \"$5\" = \"sys.boot_completed\" ]; then\n  if [ -f \"{}\" ]; then\n    echo \"1\"\n    exit 0\n  fi\n  exit 1\nfi\nexit 1\n",
+                marker.display(),
+                marker.display()
+            ),
+        );
+
+        assert_eq!(run_execute(tmp.path(), "local", "j-boot", "boot-test", &[]), 0);
+        let res = read_result(tmp.path(), "j-boot");
+        assert_eq!(res["exitCode"], 0);
+        assert!(res.get("fault").is_none());
+        assert!(marker.exists());
+        assert_eq!(
+            fs::read_to_string(runtime_dir(tmp.path()).join("j-boot/artifacts/serial.txt"))
+                .unwrap()
+                .trim(),
+            "emulator-5562"
+        );
+        assert!(runtime_dir(tmp.path())
+            .join("j-boot/android-emulator.log")
+            .exists());
     }
 }
